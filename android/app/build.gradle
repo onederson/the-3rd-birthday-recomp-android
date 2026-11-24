@@ -22,7 +22,10 @@ android {
         externalNativeBuild {
             cmake {
                 arguments "-DT3B_ROOT=${t3bRoot}", "-DT3B_GAME=${t3bGame}",
-                          '-DANDROID_STL=c++_static', '-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON'
+                          '-DANDROID_STL=c++_static', '-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON',
+                          // cap native compile jobs (the generated chunks are large; t3bJobs=N overrides)
+                          "-DCMAKE_JOB_POOLS=t3b=${project.findProperty('t3bJobs') ?: 3}",
+                          '-DCMAKE_JOB_POOL_COMPILE=t3b', '-DCMAKE_JOB_POOL_LINK=t3b'
                 targets 'main', 'game', 'SDL3-shared'
             }
         }
