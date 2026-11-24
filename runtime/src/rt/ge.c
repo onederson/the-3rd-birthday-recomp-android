@@ -248,30 +248,48 @@ static void decode_vtype(uint32_t vt, VFmt *v) {
  * (PPSSPP VertexDecoder Step_PosS8ToFloat/Step_PosS16ToFloat). Through-mode keeps raw screen
  * units (x/y signed, z unsigned depth). Reading transform-mode s16 unscaled made every
  * fixed-point model (briefing map, hangar geometry) 32768x too large. */
+/* Vertex attribute reads: one range check per attribute instead of one per component (these
+ * run for every vertex of every draw). vptr returns the host bytes of [a, a+n) when the whole
+ * span is in range and contiguous on the host (the scratchpad is remapped), else NULL and the
+ * reads go through the checked accessors as before. */
+static inline const uint8_t *vptr(uint32_t a, uint32_t n) {
+    if (!sr_inrange(a) || !sr_inrange(a + n - 1)) return NULL;
+    const uint8_t *h = (const uint8_t *)SR_HOST(a);
+    return (const uint8_t *)SR_HOST(a + n - 1) == h + n - 1 ? h : NULL;
+}
+static inline uint8_t  ld8 (const uint8_t *p) { return *p; }
+static inline uint16_t ld16(const uint8_t *p) { uint16_t v; memcpy(&v, p, 2); return v; }
+static inline uint32_t ld32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
+#define VR8(o)  (h ? ld8 (h + (o)) : MEM_R8 (a + (o)))
+#define VR16(o) (h ? ld16(h + (o)) : MEM_R16(a + (o)))
+#define VR32(o) (h ? ld32(h + (o)) : MEM_R32(a + (o)))
+static inline uint32_t vcsz(int fmt) { return fmt == 3 ? 4u : fmt == 2 ? 2u : 1u; }
+
 static void read_pos(uint32_t addr, const VFmt *v, float *x, float *y, float *z) {
     uint32_t a = addr + (uint32_t)v->pos_off;
+    const uint8_t *h = vptr(a, 3u * vcsz(v->pos_fmt ? v->pos_fmt : 3));
     if (v->pos_fmt == 3) {
-        uint32_t xi = MEM_R32(a), yi = MEM_R32(a+4), zi = MEM_R32(a+8);
+        uint32_t xi = VR32(0), yi = VR32(4), zi = VR32(8);
         memcpy(x, &xi, 4); memcpy(y, &yi, 4); memcpy(z, &zi, 4);
     } else if (v->pos_fmt == 2) {
         if (v->through) {
-            *x = (float)(int16_t)MEM_R16(a);
-            *y = (float)(int16_t)MEM_R16(a+2);
-            *z = (float)(uint16_t)MEM_R16(a+4);
+            *x = (float)(int16_t)VR16(0);
+            *y = (float)(int16_t)VR16(2);
+            *z = (float)(uint16_t)VR16(4);
         } else {
-            *x = (float)(int16_t)MEM_R16(a)   * (1.0f / 32768.0f);
-            *y = (float)(int16_t)MEM_R16(a+2) * (1.0f / 32768.0f);
-            *z = (float)(int16_t)MEM_R16(a+4) * (1.0f / 32768.0f);
+            *x = (float)(int16_t)VR16(0)   * (1.0f / 32768.0f);
+            *y = (float)(int16_t)VR16(2) * (1.0f / 32768.0f);
+            *z = (float)(int16_t)VR16(4) * (1.0f / 32768.0f);
         }
     } else {
         if (v->through) {
-            *x = (float)(int8_t)MEM_R8(a);
-            *y = (float)(int8_t)MEM_R8(a+1);
-            *z = (float)(uint8_t)MEM_R8(a+2);
+            *x = (float)(int8_t)VR8(0);
+            *y = (float)(int8_t)VR8(1);
+            *z = (float)(uint8_t)VR8(2);
         } else {
-            *x = (float)(int8_t)MEM_R8(a)   * (1.0f / 128.0f);
-            *y = (float)(int8_t)MEM_R8(a+1) * (1.0f / 128.0f);
-            *z = (float)(int8_t)MEM_R8(a+2) * (1.0f / 128.0f);
+            *x = (float)(int8_t)VR8(0)   * (1.0f / 128.0f);
+            *y = (float)(int8_t)VR8(1) * (1.0f / 128.0f);
+            *z = (float)(int8_t)VR8(2) * (1.0f / 128.0f);
         }
     }
 }
@@ -283,24 +301,25 @@ static void read_pos(uint32_t addr, const VFmt *v, float *x, float *y, float *z)
 static void read_tc(uint32_t addr, const VFmt *v, float *u, float *tv) {
     if (v->tc_off < 0) { *u = 0; *tv = 0; return; }
     uint32_t a = addr + (uint32_t)v->tc_off;
+    const uint8_t *h = vptr(a, 2u * vcsz(v->tc_fmt));
     if (v->tc_fmt == 3) {
-        uint32_t ui = MEM_R32(a), vi = MEM_R32(a+4);
+        uint32_t ui = VR32(0), vi = VR32(4);
         memcpy(u, &ui, 4); memcpy(tv, &vi, 4);
     } else if (v->tc_fmt == 2) {
         if (v->through) {
-            *u  = (float)(uint16_t)MEM_R16(a);
-            *tv = (float)(uint16_t)MEM_R16(a+2);
+            *u  = (float)(uint16_t)VR16(0);
+            *tv = (float)(uint16_t)VR16(2);
         } else {
-            *u  = (float)(uint16_t)MEM_R16(a)  * (1.0f / 32768.0f);
-            *tv = (float)(uint16_t)MEM_R16(a+2) * (1.0f / 32768.0f);
+            *u  = (float)(uint16_t)VR16(0)  * (1.0f / 32768.0f);
+            *tv = (float)(uint16_t)VR16(2) * (1.0f / 32768.0f);
         }
     } else {
         if (v->through) {
-            *u  = (float)MEM_R8(a);
-            *tv = (float)MEM_R8(a+1);
+            *u  = (float)VR8(0);
+            *tv = (float)VR8(1);
         } else {
-            *u  = (float)MEM_R8(a)  * (1.0f / 128.0f);
-            *tv = (float)MEM_R8(a+1) * (1.0f / 128.0f);
+            *u  = (float)VR8(0)  * (1.0f / 128.0f);
+            *tv = (float)VR8(1) * (1.0f / 128.0f);
         }
     }
 }
@@ -309,17 +328,18 @@ static void read_tc(uint32_t addr, const VFmt *v, float *u, float *tv) {
 static void read_nrm(uint32_t addr, const VFmt *v, float *x, float *y, float *z) {
     if (v->nrm_off < 0) { *x = 0; *y = 0; *z = 1; return; }
     uint32_t a = addr + (uint32_t)v->nrm_off;
+    const uint8_t *h = vptr(a, 3u * vcsz(v->nrm_fmt));
     if (v->nrm_fmt == 3) {
-        uint32_t xi = MEM_R32(a), yi = MEM_R32(a+4), zi = MEM_R32(a+8);
+        uint32_t xi = VR32(0), yi = VR32(4), zi = VR32(8);
         memcpy(x, &xi, 4); memcpy(y, &yi, 4); memcpy(z, &zi, 4);
     } else if (v->nrm_fmt == 2) {
-        *x = (float)(int16_t)MEM_R16(a)   * (1.0f / 32768.0f);
-        *y = (float)(int16_t)MEM_R16(a+2) * (1.0f / 32768.0f);
-        *z = (float)(int16_t)MEM_R16(a+4) * (1.0f / 32768.0f);
+        *x = (float)(int16_t)VR16(0)   * (1.0f / 32768.0f);
+        *y = (float)(int16_t)VR16(2) * (1.0f / 32768.0f);
+        *z = (float)(int16_t)VR16(4) * (1.0f / 32768.0f);
     } else {
-        *x = (float)(int8_t)MEM_R8(a)   * (1.0f / 128.0f);
-        *y = (float)(int8_t)MEM_R8(a+1) * (1.0f / 128.0f);
-        *z = (float)(int8_t)MEM_R8(a+2) * (1.0f / 128.0f);
+        *x = (float)(int8_t)VR8(0)   * (1.0f / 128.0f);
+        *y = (float)(int8_t)VR8(1) * (1.0f / 128.0f);
+        *z = (float)(int8_t)VR8(2) * (1.0f / 128.0f);
     }
     if (ge.reverse_normal) { *x = -*x; *y = -*y; *z = -*z; }
 }
@@ -328,10 +348,11 @@ static void read_nrm(uint32_t addr, const VFmt *v, float *x, float *y, float *z)
  * Step_WeightsU8/U16), float raw. */
 static void read_weights(uint32_t addr, const VFmt *v, float *w) {
     uint32_t a = addr + (uint32_t)v->w_off;
+    const uint8_t *h = v->w_n > 0 ? vptr(a, (uint32_t)v->w_n * vcsz(v->w_fmt)) : NULL;
     for (int i = 0; i < v->w_n; i++) {
-        if (v->w_fmt == 3) { uint32_t t = MEM_R32(a + 4u*(uint32_t)i); memcpy(&w[i], &t, 4); }
-        else if (v->w_fmt == 2) w[i] = (float)MEM_R16(a + 2u*(uint32_t)i) * (1.0f / 32768.0f);
-        else                    w[i] = (float)MEM_R8(a + (uint32_t)i)     * (1.0f / 128.0f);
+        if (v->w_fmt == 3) { uint32_t t = VR32(4u*(uint32_t)i); memcpy(&w[i], &t, 4); }
+        else if (v->w_fmt == 2) w[i] = (float)VR16(2u*(uint32_t)i) * (1.0f / 32768.0f);
+        else                    w[i] = (float)VR8((uint32_t)i)     * (1.0f / 128.0f);
     }
 }
 
@@ -360,8 +381,9 @@ static void read_color(uint32_t addr, const VFmt *v, int *r, int *g, int *b, int
         return;
     }
     uint32_t ca = addr + (uint32_t)v->col_off;
-    if (v->col_fmt == 7) unpack_color(MEM_R32(ca), 3, r, g, b, a);
-    else unpack_color(MEM_R16(ca), v->col_fmt - 4, r, g, b, a);
+    const uint8_t *hc = vptr(ca, v->col_fmt == 7 ? 4u : 2u);
+    if (v->col_fmt == 7) unpack_color(hc ? ld32(hc) : MEM_R32(ca), 3, r, g, b, a);
+    else unpack_color(hc ? ld16(hc) : MEM_R16(ca), v->col_fmt - 4, r, g, b, a);
 }
 
 /* Look up a CLUT entry (palette index -> RGBA). */
@@ -1349,7 +1371,7 @@ static void light_vertex(float wx, float wy, float wz, float nx, float ny, float
             float d = sqrtf(d2);
             float den = s_tl_att[i][0] + s_tl_att[i][1]*d + s_tl_att[i][2]*d2;
             att = den > 0.0f ? clampf01(1.0f/den) : 1.0f;
-            if (d > 0.0f) { lx/=d; ly/=d; lz/=d; }
+            if (d > 0.0f) { const float id = 1.0f / d; lx*=id; ly*=id; lz*=id; }
         }                    /* directional: normalized in tl_setup */
         float ndl = nx*lx + ny*ly + nz*lz;
         if (ndl < 0.0f) ndl = 0.0f;
@@ -1424,6 +1446,7 @@ typedef struct { uint32_t k[6]; int used; float bone[96], world[12], view[12], p
 static SkinRec *s_skin[2];
 int g_ge_interp_on = 0;   /* gui.c: frame interpolation is on (else no tracking cost) */
 static int s_skin_cur = 0, s_skin_n = 0;
+static uint16_t s_skin_used[2][SKIN_HASH / 2];   /* slots taken in each table (cleared per frame) */
 static const SkinRec *s_skin_prev = NULL;   /* the current draw's previous-frame matrices */
 static uint32_t skin_hash(const uint32_t *k) {
     uint32_t h = 2166136261u;
@@ -1447,7 +1470,8 @@ static const SkinRec *skin_track(const GeDrawInfo *d, const VFmt *vf) {
         if (!cur[i].used) { slot = &cur[i]; break; }
         k[5]++;
     }
-    memcpy(slot->k, k, sizeof(k)); slot->used = 1; s_skin_n++;
+    memcpy(slot->k, k, sizeof(k)); slot->used = 1;
+    s_skin_used[s_skin_cur][s_skin_n++] = (uint16_t)(slot - cur);
     memcpy(slot->bone, ge.bone, sizeof(slot->bone)); memcpy(slot->world, ge.world, sizeof(slot->world));
     memcpy(slot->view, ge.view, sizeof(slot->view)); memcpy(slot->proj, ge.proj, sizeof(slot->proj));
     const SkinRec *prev = s_skin[s_skin_cur ^ 1];
@@ -1461,8 +1485,14 @@ static const SkinRec *skin_track(const GeDrawInfo *d, const VFmt *vf) {
 /* frame boundary (gui.c, with gegpu_interp_frame) */
 void ge_interp_frame(void) {
     if (!s_skin[0]) return;
+    /* the table about to be reused: clear only its used slots (zeroing all 4096 records was
+     * ~2.3 MB of memset per frame) */
+    const int old_n = s_skin_n;
     s_skin_cur ^= 1;
-    memset(s_skin[s_skin_cur], 0, SKIN_HASH * sizeof(SkinRec));
+    {   static int n_in[2];
+        n_in[s_skin_cur ^ 1] = old_n;
+        for (int i = 0; i < n_in[s_skin_cur]; i++) s_skin[s_skin_cur][s_skin_used[s_skin_cur][i]].used = 0;
+        n_in[s_skin_cur] = 0; }
     s_skin_n = 0;
     s_skin_prev = NULL;
 }
@@ -1583,7 +1613,7 @@ static void transform_vtx_clip(uint32_t addr, const VFmt *vf, CVtx *o) {
             read_nrm_skinned(addr, vf, skw, skinned, &sx, &sy, &sz2);
             if (((ge.tex_map_mode >> 8) & 3) == 2) {
                 float nl = sqrtf(sx*sx + sy*sy + sz2*sz2);
-                if (nl > 0.0f) { sx /= nl; sy /= nl; sz2 /= nl; }
+                if (nl > 0.0f) { const float in = 1.0f / nl; sx *= in; sy *= in; sz2 *= in; }
             }
             break;
         }
@@ -1599,7 +1629,7 @@ static void transform_vtx_clip(uint32_t addr, const VFmt *vf, CVtx *o) {
         read_nrm_skinned(addr, vf, skw, skinned, &nx2, &ny2, &nz2);
         mat33_mul(ge.world, nx2, ny2, nz2, &wnx2, &wny2, &wnz2);
         float nl2 = sqrtf(wnx2*wnx2 + wny2*wny2 + wnz2*wnz2);
-        if (nl2 > 0.0f) { wnx2 /= nl2; wny2 /= nl2; wnz2 /= nl2; }
+        if (nl2 > 0.0f) { const float in = 1.0f / nl2; wnx2 *= in; wny2 *= in; wnz2 *= in; }
         float st2[2];
         for (int li = 0; li < 2; li++) {
             int l = (int)((ge.tex_shade_ls >> (li * 8)) & 3);
@@ -1628,7 +1658,7 @@ static void transform_vtx_clip(uint32_t addr, const VFmt *vf, CVtx *o) {
         float wnx, wny, wnz;
         mat33_mul(ge.world, nx, ny, nz, &wnx, &wny, &wnz);
         float nl = sqrtf(wnx*wnx + wny*wny + wnz*wnz);
-        if (nl > 0.0f) { wnx/=nl; wny/=nl; wnz/=nl; }
+        if (nl > 0.0f) { const float in = 1.0f / nl; wnx*=in; wny*=in; wnz*=in; }   /* one divide, not three */
         light_vertex(wx, wy, wz, wnx, wny, wnz, o->r, o->g, o->b, o->a, &o->r, &o->g, &o->b, &o->a);
     }
 
@@ -1701,6 +1731,10 @@ static void xc_vtx(uint32_t vbase, uint32_t ibase, int idxfmt, int i, const VFmt
     const uint32_t vi = idxfmt ? index_value(ibase, idxfmt, i) : (uint32_t)i;
     const uint32_t k = vi - s_xc_lo;
     if (s_xc_tag[k] != s_xc_gen) {
+        /* vertex data is read straight from guest RAM and mostly misses the cache: ask for the
+         * vertices a few ahead now, so their loads overlap this one's math */
+        {   const uint32_t ahead = vbase + (vi + 6u) * (uint32_t)vf->stride;
+            if (sr_inrange(ahead)) __builtin_prefetch(SR_HOST(ahead)); }
         transform_vtx_clip(vbase + vi * (uint32_t)vf->stride, vf, &s_xc[k]);
         s_xc_tag[k] = s_xc_gen;
     }
