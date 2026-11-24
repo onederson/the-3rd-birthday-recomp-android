@@ -1,0 +1,67 @@
+# Native build of the Android port: SDL3 (from source), libmain.so (the runtime, no game code) and
+# libgame.so (the recompiled game, generated from the player's own disc on their PC).
+#
+# Configure-time inputs (passed by app/build.gradle from gradle properties):
+#   T3B_ROOT  the repository root (default: three levels up)
+#   T3B_GAME  the game id (default ULUS10567); the generated code is read from
+#             ${T3B_ROOT}/build/${T3B_GAME}/gen and game_addrs.h / mods_gen.c from build/${T3B_GAME}
+cmake_minimum_required(VERSION 3.22)
+project(t3b_android C CXX)
+
+get_filename_component(_def_root "${CMAKE_CURRENT_LIST_DIR}/../../.." ABSOLUTE)
+set(T3B_ROOT "${_def_root}" CACHE PATH "repository root")
+set(T3B_GAME "ULUS10567" CACHE STRING "game id")
+set(RT   "${T3B_ROOT}/runtime/src/rt")
+set(TP   "${T3B_ROOT}/runtime/third_party")
+set(OUT  "${T3B_ROOT}/build/${T3B_GAME}")
+set(DEPS "${T3B_ROOT}/android/deps")
+file(READ "${T3B_ROOT}/VERSION" T3B_VERSION)
+string(STRIP "${T3B_VERSION}" T3B_VERSION)
+
+# ---- SDL3 (shared, as SDLActivity expects libSDL3.so) ----
+set(SDL_SHARED ON CACHE BOOL "" FORCE)
+set(SDL_STATIC OFF CACHE BOOL "" FORCE)
+set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
+set(SDL_TESTS OFF CACHE BOOL "" FORCE)
+set(SDL_EXAMPLES OFF CACHE BOOL "" FORCE)
+add_subdirectory("${DEPS}/SDL3-3.4.20" SDL3 EXCLUDE_FROM_ALL)
+
+# ---- libmain.so: the runtime ----
+set(RT_SRCS
+    recomp.c vfpu_interp.c hle.c hle_ext.c sched.c iso.c mpeg.c pgf.c gui.c audio.c savedata.c
+    ctrl_server.c atrac_hle.c sas_hle.c twinstick.c mods.c cheats.c ge.c
+    gpu_sdl3vk/sdl3vk.c gpu_sdl3vk/ge_gpu.c gpu_sdl3vk/texpack_ppsspp.c
+    platform/win_compat.c platform/fiber_posix.c
+    platform/android/driver_android.c platform/android/h264_android.c
+    platform/android/osk_android.c platform/android/update_android.c)
+list(TRANSFORM RT_SRCS PREPEND "${RT}/")
+
+set(AT3_SRCS atrac atrac3 atrac3plus atrac3plusdec atrac3plusdsp get_bits compat fft mem)
+list(TRANSFORM AT3_SRCS PREPEND "${TP}/at3_standalone/")
+list(TRANSFORM AT3_SRCS APPEND ".cpp")
+
+add_library(main SHARED ${RT_SRCS} ${AT3_SRCS} "${RT}/at3_bridge.cpp"
+            "${TP}/xbrz/xbrz.cpp" "${TP}/xbrz/xbrz_c.cpp")
+target_include_directories(main PRIVATE "${RT}" "${RT}/platform" "${OUT}" "${DEPS}"
+                           "${TP}/at3_standalone" "${TP}/at3_shim")
+target_compile_definitions(main PRIVATE SR_SDL3VK _GNU_SOURCE SR_VERSION="${T3B_VERSION}")
+target_compile_options(main PRIVATE -O2 -fno-math-errno -w
+                       $<$<COMPILE_LANGUAGE:C>:-std=gnu11>
+                       $<$<COMPILE_LANGUAGE:CXX>:-std=c++17>)
+target_link_libraries(main PRIVATE SDL3::SDL3-shared vulkan android log mediandk m dl)
+# 16 KB page devices (Android 15+): keep segments aligned
+target_link_options(main PRIVATE "-Wl,-z,max-page-size=16384")
+
+# ---- libgame.so: the recompiled game code + glue + code mods ----
+file(GLOB GEN_SRCS "${OUT}/gen/recomp_*.c")
+if(NOT GEN_SRCS)
+    message(FATAL_ERROR "No generated game code in ${OUT}/gen. Run scripts/android_build.ps1 "
+                        "(or scripts/build.sh) with your disc image first.")
+endif()
+add_library(game SHARED ${GEN_SRCS} "${RT}/game_glue.c" "${OUT}/mods_gen.c")
+target_include_directories(game PRIVATE "${RT}" "${RT}/platform" "${OUT}" "${OUT}/gen")
+target_compile_definitions(game PRIVATE SR_SDL3VK SR_GAME_DLL)
+# the generated chunks are huge: -O1 like the Windows build; sibling calls keep guest tail calls flat
+target_compile_options(game PRIVATE -O1 -foptimize-sibling-calls -fno-math-errno -w -std=gnu11
+                       -include "${RT}/platform/win_compat.h")
+target_link_options(game PRIVATE "-Wl,-z,max-page-size=16384")

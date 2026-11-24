@@ -51,3 +51,11 @@ dist/
 
 # Unlock-all system data (unlocks/README.md) is shipped on purpose
 !unlocks/ULUS10567SYSDATA/*.BIN
+
+# Android port
+android/deps/
+android/.gradle/
+android/build/
+android/app/build/
+android/app/.cxx/
+android/local.properties
