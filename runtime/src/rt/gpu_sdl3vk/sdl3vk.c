@@ -1494,6 +1494,25 @@ int sdl3vk_init(const char *title) {
 
 /* ---- input -------------------------------------------------------------------------- */
 
+#ifdef __ANDROID__
+/* Touch controls state, written by the Java UI thread (TouchControls.nativeTouch) and read
+ * once per input poll. Buttons use the PSP bit layout (cross 0x4000, start 0x8, ...) plus
+ * TOUCH_MENU for the settings-menu button; the stick is (lx << 8 | ly), or -1 when released. */
+#include <jni.h>
+#define TOUCH_MENU 0x80000000u
+static int      s_touch_btn = 0;
+static int      s_touch_stick = -1;
+static uint32_t s_touch_prev = 0;
+JNIEXPORT void JNICALL Java_org_t3brecomp_port_TouchControls_nativeTouch(JNIEnv *env, jclass cls,
+                                                                         jint buttons, jint lx, jint ly) {
+    (void)env; (void)cls;
+    int st = -1;
+    if (lx >= 0 && ly >= 0) st = ((lx > 255 ? 255 : lx) << 8) | (ly > 255 ? 255 : ly);
+    __atomic_store_n(&s_touch_stick, st, __ATOMIC_RELAXED);
+    __atomic_store_n(&s_touch_btn, (int)buttons, __ATOMIC_RELAXED);
+}
+#endif
+
 static void poll_input(int *quit) {
     SDL_Event ev;
     static int loaded = 0;
@@ -1678,6 +1697,23 @@ static void poll_input(int *quit) {
         stick_deadzone(&gx, &gy, s_dz_r);
         rx += gx; ry += gy;
     }
+#ifdef __ANDROID__
+    {   /* on-screen touch controls (GameActivity's TouchControls view, via JNI) */
+        const uint32_t tb = (uint32_t)__atomic_load_n(&s_touch_btn, __ATOMIC_RELAXED);
+        const int tst = __atomic_load_n(&s_touch_stick, __ATOMIC_RELAXED);
+        const uint32_t down = tb & ~s_touch_prev;          /* edges also drive the settings menu */
+        if (down & TOUCH_MENU) s_menu_ev |= SDL3VK_MENU_TOGGLE;
+        if (down & 0x0010) s_menu_ev |= SDL3VK_MENU_UP;
+        if (down & 0x0040) s_menu_ev |= SDL3VK_MENU_DOWN;
+        if (down & 0x0080) s_menu_ev |= SDL3VK_MENU_LEFT;
+        if (down & 0x0020) s_menu_ev |= SDL3VK_MENU_RIGHT;
+        if (down & 0x4000) s_menu_ev |= SDL3VK_MENU_OK;
+        if (down & 0x2000) s_menu_ev |= SDL3VK_MENU_BACK;
+        s_touch_prev = tb;
+        b |= tb & 0xFFFFu;
+        if (tst >= 0) { lx = (uint8_t)(tst >> 8); ly = (uint8_t)(tst & 0xFF); }
+    }
+#endif
     s_rx = rx < -1.0f ? -1.0f : rx > 1.0f ? 1.0f : rx;
     s_ry = ry < -1.0f ? -1.0f : ry > 1.0f ? 1.0f : ry;
     /* button changes go to the log (capped): "the menu opened while walking" reports */
