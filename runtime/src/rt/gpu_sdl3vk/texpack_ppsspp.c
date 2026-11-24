@@ -18,8 +18,12 @@
 
 #define XXH_INLINE_ALL
 #include <xxhash.h>
+#ifdef _WIN32
 #include <emmintrin.h>
 #include <windows.h>
+#else
+#include "win_compat.h"
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -44,6 +48,7 @@ static const uint32_t k_align[16] = {
 /* PPSSPP's QuickTexHashSSE2 (GPU/Common/TextureDecoder.cpp), the Windows "quick" hash */
 static uint32_t quick_hash(const void *checkp, uint32_t size) {
     uint32_t check = 0;
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
     if (((intptr_t)checkp & 0xf) == 0 && (size & 0x3f) == 0) {
         __m128i cursor = _mm_set1_epi32(0);
         __m128i cursor2 = _mm_set_epi16(0x0001, 0x0083, 0x4309, 0x4d9b, (short)0xb651, 0x4b73, (short)0x9bd9, (short)0xc00b);
@@ -62,7 +67,31 @@ static uint32_t quick_hash(const void *checkp, uint32_t size) {
         cursor = _mm_add_epi32(cursor, _mm_srli_si128(cursor, 8));
         cursor = _mm_add_epi32(cursor, _mm_srli_si128(cursor, 4));
         check = (uint32_t)_mm_cvtsi128_si32(cursor);
-    } else {
+    } else
+#else
+    /* The same QuickTexHashSSE2 computed lane by lane (PPSSPP's NEON version matches it too), so
+     * texture-pack hashes are identical on ARM and x86. Little-endian: u16/u32 views of 16 bytes. */
+    if (((intptr_t)checkp & 0xf) == 0 && (size & 0x3f) == 0) {
+        typedef union { uint16_t h[8]; uint32_t w[4]; } V128;
+        V128 cur = {{0}}, cur2 = {{0xc00b, 0x9bd9, 0x4b73, 0xb651, 0x4d9b, 0x4309, 0x0083, 0x0001}};
+        const uint8_t *b = (const uint8_t *)checkp;
+        for (uint32_t i = 0; i < size / 16; i += 4) {
+            V128 p0, p1, p2, p3;
+            memcpy(&p0, b + (i + 0) * 16, 16); memcpy(&p1, b + (i + 1) * 16, 16);
+            memcpy(&p2, b + (i + 2) * 16, 16); memcpy(&p3, b + (i + 3) * 16, 16);
+            for (int k = 0; k < 8; k++) cur.h[k] = (uint16_t)(cur.h[k] + (uint16_t)(p0.h[k] * cur2.h[k]));
+            for (int k = 0; k < 4; k++) cur.w[k] ^= p1.w[k];
+            for (int k = 0; k < 4; k++) cur.w[k] += p2.w[k];
+            for (int k = 0; k < 8; k++) cur.h[k] ^= (uint16_t)(p3.h[k] * cur2.h[k]);
+            for (int k = 0; k < 8; k++) cur2.h[k] = (uint16_t)(cur2.h[k] + 0x2455);
+        }
+        for (int k = 0; k < 4; k++) cur.w[k] += cur2.w[k];
+        cur.w[0] += cur.w[2]; cur.w[1] += cur.w[3];        /* + (cursor >> 8 bytes) */
+        cur.w[0] += cur.w[1];                               /* + (cursor >> 4 bytes) */
+        check = cur.w[0];
+    } else
+#endif
+    {
         const uint32_t *p = (const uint32_t *)checkp;
         for (uint32_t i = 0; i < size / 8; ++i) { check += *p++; check ^= *p++; }
     }

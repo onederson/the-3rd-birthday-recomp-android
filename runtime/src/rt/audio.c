@@ -10,8 +10,12 @@
  */
 
 #define _CRT_SECURE_NO_WARNINGS
+#ifdef _WIN32
 #include <windows.h>
 #include <mmsystem.h>
+#else
+#include "win_compat.h"
+#endif
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>

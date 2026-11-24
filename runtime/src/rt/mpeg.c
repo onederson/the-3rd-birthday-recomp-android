@@ -24,7 +24,11 @@ int  sr_h264_frame(int id, int eos, uint8_t *dst, int frameWidth, int pixelMode)
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include "win_compat.h"
+#endif
 #include "at3_bridge.h"
 
 /* ---- constants (PPSSPP sceMpeg.cpp/.h) ---- */

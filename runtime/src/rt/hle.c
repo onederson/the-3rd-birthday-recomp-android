@@ -26,10 +26,14 @@
 #include <string.h>
 #include <wchar.h>
 #include <setjmp.h>
-#include <direct.h>   /* _mkdir for the writable fs/ scratch dir */
 #include <time.h>     /* timespec_get: intro skip timeouts */
+#ifdef _WIN32
+#include <direct.h>   /* _mkdir for the writable fs/ scratch dir */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>  /* memory stick folders: CreateDirectoryA, GetFileAttributesExA, ... */
+#else
+#include "win_compat.h"
+#endif
 
 uint32_t sr_last_nid = 0;
 

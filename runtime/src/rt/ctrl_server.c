@@ -10,9 +10,13 @@
  *   dump <hexaddr> <hexlen> <path>  guest memory as a raw file
  *   vcount                     vblanks so far
  * Each command gets one reply line ("ok ..." / "err ..."). */
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
 #include <windows.h>
+#else
+#include "win_compat.h"
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -41,6 +45,7 @@ void ctrlsrv_apply(uint32_t *btn, uint8_t *lx, uint8_t *ly) {
     }
 }
 
+#ifdef _WIN32
 static void reply(SOCKET c, const char *s) { send(c, s, (int)strlen(s), 0); }
 
 static void handle(SOCKET c, char *line) {
@@ -120,9 +125,12 @@ static DWORD WINAPI server(LPVOID p) {
         closesocket(c);
     }
 }
+#endif
 
 void ctrlsrv_start(void) {
+#ifdef _WIN32
     const char *e = getenv("SR_CTRL");
     if (!e || !atoi(e)) return;
     CreateThread(NULL, 0, server, (LPVOID)(intptr_t)atoi(e), 0, NULL);
+#endif
 }

@@ -11,7 +11,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include "win_compat.h"
+#endif
 
 #define A0 (s->r[4])
 #define A1 (s->r[5])

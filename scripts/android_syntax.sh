@@ -9,6 +9,7 @@ TC="$NDK/toolchains/llvm/prebuilt/windows-x86_64"
 CC="$TC/bin/clang.exe"
 INC=build/android_inc
 if [ ! -d "$INC/SDL3" ]; then mkdir -p "$INC"; cp -r /c/Users/Vendel/tools/msys64/ucrt64/include/SDL3 "$INC/"; fi
+if [ ! -f "$INC/xxhash.h" ]; then cp /c/Users/Vendel/tools/msys64/ucrt64/include/xxhash.h "$INC/"; fi
 RT=runtime/src/rt
 FILES=("$@")
 if [ ${#FILES[@]} -eq 0 ]; then

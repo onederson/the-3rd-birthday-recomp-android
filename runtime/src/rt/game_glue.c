@@ -3,6 +3,9 @@
  * the runtime's data through the macros in recomp.h and its functions through the forwarders
  * below. game.dll contains no runtime code, the runtime contains no game code. */
 #include "recomp.h"
+#ifndef _WIN32
+#include "win_compat.h"
+#endif
 
 struct SrApi sr_api;
 

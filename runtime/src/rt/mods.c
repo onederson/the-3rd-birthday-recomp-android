@@ -14,7 +14,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include "win_compat.h"
+#endif
 
 typedef struct { uint32_t addr, value; uint8_t size, always; } Patch;
 static Patch *s_patch = NULL;

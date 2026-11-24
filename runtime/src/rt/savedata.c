@@ -14,9 +14,13 @@
  */
 
 #define _CRT_SECURE_NO_WARNINGS
-#define WIN32_LEAN_AND_MEAN
 #include "recomp.h"
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#else
+#include "win_compat.h"
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

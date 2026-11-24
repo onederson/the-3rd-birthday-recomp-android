@@ -20,7 +20,11 @@
 #include <SDL3/SDL_vulkan.h>
 #include <vulkan/vulkan.h>
 #define WIN32_LEAN_AND_MEAN
+#ifdef _WIN32
 #include <windows.h>                        /* GDI text for the toast */
+#else
+#include "win_compat.h"
+#endif
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -466,6 +470,7 @@ void sdl3vk_toast(const char *msg, int ms) {
 
 /* Render a label's bitmap for a font of `px` pixels. Returns 0 if unavailable. */
 static int label_render(Label *L, int px, int accent) {
+#ifdef _WIN32
     if (!strcmp(L->drawn, L->msg) && L->px == px && L->w) return 1;
     if (!L->buf) {
         VkBufferCreateInfo bci = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
@@ -518,6 +523,11 @@ static int label_render(Label *L, int px, int accent) {
     L->w = w; L->h = h; L->px = px;
     SDL_strlcpy(L->drawn, L->msg, sizeof(L->drawn));
     return 1;
+#else
+    /* TODO android: text via stb_truetype */
+    (void)L; (void)px; (void)accent;
+    return 0;
+#endif
 }
 
 static void label_copy(const Label *L, VkImage dst, int x, int y) {
@@ -594,6 +604,7 @@ void sdl3vk_menu_show(const char *const *lines, int n, int sel) {
 }
 
 static int menu_render(int px) {
+#ifdef _WIN32
     if (!s_menu_dirty && s_menu_px == px && s_menu_w) return 1;
     if (!s_menu_buf) {
         VkBufferCreateInfo bci = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
@@ -664,6 +675,11 @@ static int menu_render(int px) {
     if (!ok) return 0;
     s_menu_w = w; s_menu_h = h; s_menu_px = px; s_menu_dirty = 0;
     return 1;
+#else
+    /* TODO android: text via stb_truetype */
+    (void)px;
+    return 0;
+#endif
 }
 
 static void menu_record(VkImage dst) {
@@ -733,6 +749,7 @@ void sdl3vk_request_screenshot_named(const char *name) {
 /* ---- screenshots (F12) -------------------------------------------------------------------
  * The visible game image (at the internal resolution, without the menu or toasts) is copied to
  * a host buffer during the present and saved as PNG through GDI+ into screenshots/. */
+#ifdef _WIN32
 typedef struct { UINT32 GdiplusVersion; void *DebugEventCallback; BOOL SuppressBackgroundThread; BOOL SuppressExternalCodecs; } GpStartupIn;
 int __stdcall GdiplusStartup(ULONG_PTR *token, const GpStartupIn *input, void *output);
 int __stdcall GdipCreateBitmapFromScan0(INT w, INT h, INT stride, INT format, BYTE *scan0, void **bitmap);
@@ -793,6 +810,16 @@ uint32_t *sdl3vk_png_load(const char *path, int *w, int *h) {
     if (out) { *w = (int)iw; *h = (int)ih; }
     return out;
 }
+#else
+int sdl3vk_png_save(const char *path, const uint32_t *rgba, int w, int h) {
+    (void)path; (void)rgba; (void)w; (void)h;
+    return 0;
+}
+uint32_t *sdl3vk_png_load(const char *path, int *w, int *h) {
+    (void)path; (void)w; (void)h;
+    return NULL;
+}
+#endif
 
 static VkBuffer s_shot_buf; static VkDeviceMemory s_shot_mem; static void *s_shot_map;
 static VkDeviceSize s_shot_cap = 0;
@@ -828,6 +855,7 @@ static void shot_record(VkImage src, int w, int h) {
 static void shot_save(void) {
     if (!s_shot_pending) return;
     s_shot_pending = 0;
+#ifdef _WIN32
     static ULONG_PTR token = 0;
     if (!token) { GpStartupIn in = { 1, NULL, FALSE, FALSE }; if (GdiplusStartup(&token, &in, NULL) != 0) { token = 0; return; } }
     WCHAR name[400];
@@ -862,6 +890,7 @@ static void shot_save(void) {
     else snprintf(msg, sizeof(msg), "Screenshot failed");
     fprintf(stderr, "screenshot: %s %ls\n", msg, name);
     if (!named) sdl3vk_toast(msg, 2000);
+#endif
 }
 
 /* ---- render scale ------------------------------------------------------------------ */
