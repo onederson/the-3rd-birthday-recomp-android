@@ -398,6 +398,11 @@ static int create_swapchain(void) {
     s_swap_fmt = pick.format;
 
     VkExtent2D ext = caps.currentExtent;
+    /* Android reports the extent as the window is shown plus a rotation the app would have to
+     * apply itself (pre-rotation); we draw upright (IDENTITY) and let the compositor rotate. */
+    VkSurfaceTransformFlagBitsKHR xform = caps.currentTransform;
+    if (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR)
+        xform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
     if (ext.width == UINT32_MAX) {   /* surface lets us choose: use the window pixel size */
         int w = 0, h = 0;
         SDL_GetWindowSizeInPixels(s_win, &w, &h);
@@ -423,7 +428,7 @@ static int create_swapchain(void) {
     sci.imageArrayLayers = 1;
     sci.imageUsage       = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     sci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    sci.preTransform     = caps.currentTransform;
+    sci.preTransform     = xform;
     sci.compositeAlpha   = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
     /* Game speed is paced by the scheduler's vblank clock (sched.c vblank_pace), not by
      * presentation. MAILBOX (no tearing, never blocks) avoids beating against the monitor
@@ -1057,7 +1062,18 @@ int sdl3vk_init(const char *title) {
     /* dual-source blending: the PSP's (1 - 2*src alpha) destination factor (ge_gpu.c) */
     VkPhysicalDeviceFeatures have, want = {0};
     vkGetPhysicalDeviceFeatures(s_pdev, &have);
-    if (have.dualSrcBlend && !getenv("SR_NODUALSRC")) { want.dualSrcBlend = VK_TRUE; sdl3vk_dual_src = 1; }
+    /* Qualcomm Adreno (vendor 0x5143; seen on the 660) hangs the GPU on the dual-source
+     * fragment shader, so it is off there unless SR_NODUALSRC=0 asks for it. */
+    int dual = have.dualSrcBlend;
+    {
+        VkPhysicalDeviceProperties pp;
+        vkGetPhysicalDeviceProperties(s_pdev, &pp);
+        const char *nd = getenv("SR_NODUALSRC");
+        if (nd && nd[0]) dual = dual && strcmp(nd, "0") == 0;
+        else if (pp.vendorID == 0x5143) dual = 0;
+    }
+    if (dual) { want.dualSrcBlend = VK_TRUE; sdl3vk_dual_src = 1; }
+    fprintf(stderr, "sdl3vk: dual-source blending %s\n", dual ? "on" : "off");
     VkDeviceCreateInfo dci = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
     dci.pEnabledFeatures = &want;
     dci.queueCreateInfoCount = 1;

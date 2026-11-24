@@ -186,6 +186,21 @@ int main(int argc, char **argv) {
     __android_log_print(ANDROID_LOG_INFO, TAG, "v%s, data in %s", SR_VERSION, dir);
     install_crash_handler();
 
+    {   /* env.cfg: optional KEY=VALUE lines exported to the environment (the SR_* debug/tuning
+           switches the desktop build reads from the shell); '#' starts a comment */
+        FILE *ef = fopen("env.cfg", "r");
+        char line[512];
+        while (ef && fgets(line, sizeof(line), ef)) {
+            line[strcspn(line, "\r\n")] = 0;
+            char *eq = strchr(line, '=');
+            if (line[0] == '#' || !eq || eq == line) continue;
+            *eq = 0;
+            setenv(line, eq + 1, 1);
+            __android_log_print(ANDROID_LOG_INFO, TAG, "env %s=%s", line, eq + 1);
+        }
+        if (ef) fclose(ef);
+    }
+
     if (!unpack_assets()) return 1;
     char iso[1024];
     if (!find_iso(iso, sizeof(iso))) {
