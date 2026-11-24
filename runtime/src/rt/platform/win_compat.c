@@ -1,5 +1,6 @@
 #ifndef _WIN32
 
+#define WIN_COMPAT_IMPL
 #include "win_compat.h"
 
 #include <dirent.h>
@@ -23,6 +24,13 @@ static void normalize_path(const char *src, char *dst, size_t dst_sz) {
         i++;
     }
     dst[i] = '\0';
+}
+
+FILE *wc_fopen(const char *path, const char *mode) {
+    if (!path) return NULL;
+    char norm[PATH_MAX];
+    normalize_path(path, norm, sizeof(norm));
+    return fopen(norm, mode);
 }
 
 typedef struct WinFindHandle {

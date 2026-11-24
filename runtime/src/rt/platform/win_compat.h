@@ -269,6 +269,13 @@ int   MessageBoxA(HANDLE hWnd, LPCSTR lpText, LPCSTR lpCaption, UINT uType);
 int   _putenv(const char *string);
 DWORD GetModuleFileNameA(HANDLE hModule, LPSTR lpFilename, DWORD nSize);
 
+/* fopen that accepts Windows '\' separators (the runtime builds paths like
+ * "memstick\PSP\SAVEDATA\..." and opens them with plain fopen) */
+FILE *wc_fopen(const char *path, const char *mode);
+#if !defined(__cplusplus) && !defined(WIN_COMPAT_IMPL)
+#define fopen wc_fopen
+#endif
+
 #ifdef __cplusplus
 }
 #endif

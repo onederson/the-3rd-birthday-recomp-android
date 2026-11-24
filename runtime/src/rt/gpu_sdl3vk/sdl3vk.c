@@ -992,7 +992,13 @@ int sdl3vk_init(const char *title) {
       int a, b; if (e && sscanf(e, "%dx%d", &a, &b) == 2 && a > 0 && b > 0) { ww = a; wh = b; } }
     s_win = SDL_CreateWindow(title ? title : "PSP Recomp",
                              ww, wh,
-                             SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE);
+                             SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE
+#ifdef __ANDROID__
+                             /* immersive: otherwise the status and navigation bars are drawn
+                              * over the frame (the app is laid out edge to edge) */
+                             | SDL_WINDOW_FULLSCREEN
+#endif
+                             );
     if (!s_win) {
         fprintf(stderr, "sdl3vk: SDL_CreateWindow failed: %s\n", SDL_GetError());
         return 0;
