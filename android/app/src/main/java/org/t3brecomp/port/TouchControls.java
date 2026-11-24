@@ -76,6 +76,16 @@ public class TouchControls extends View {
 
     // Scaling
     private float mDp = 1.0f;
+    private float mUserScale = 1.0f;   // settings panel: on-screen controls size
+
+    /** Size multiplier from the settings panel (0.7 .. 1.5). */
+    public void setUserScale(float s) {
+        s = Math.max(0.5f, Math.min(2.0f, s));
+        if (s == mUserScale) return;
+        mUserScale = s;
+        if (getWidth() > 0 && getHeight() > 0) updateLayout(getWidth(), getHeight());
+        invalidate();
+    }
 
     // Last dispatched state
     private int mLastButtons = 0;
@@ -183,7 +193,7 @@ public class TouchControls extends View {
         if (density <= 0) density = 1.0f;
         float minDimDp = Math.min(w, h) / density;
         float scale = Math.max(0.75f, Math.min(1.25f, minDimDp / 360.0f));
-        float dp = density * scale;
+        float dp = density * scale * mUserScale;
         mDp = dp;
 
         // Stroke widths

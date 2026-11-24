@@ -286,6 +286,33 @@ void sdl3vk_bind_reset(void) {
     s_dz_l = s_dz_r = DZ_DEFAULT;
     bind_save();
 }
+/* Direct access for the Android settings panel, which captures controller buttons itself
+ * (SDL does not see the keys while the panel has focus). */
+const char *sdl3vk_bind_id(int a) { return a >= 0 && a < BA_COUNT ? k_acts[a].id : ""; }
+int  sdl3vk_bind_pad(int a) { return a >= 0 && a < BA_COUNT ? s_bind[a].pad : PADB_NONE; }
+void sdl3vk_bind_set_pad(int a, int pad) {
+    if (a < 0 || a >= BA_COUNT) return;
+    if (pad != PADB_LT && pad != PADB_RT && (pad < 0 || pad >= SDL_GAMEPAD_BUTTON_COUNT)) pad = PADB_NONE;
+    if (pad != PADB_NONE)          /* one action per button: take it from whoever had it */
+        for (int i = 0; i < BA_COUNT; i++) if (i != a && s_bind[i].pad == pad) s_bind[i].pad = PADB_NONE;
+    s_bind[a].pad = pad;
+    bind_save();
+}
+/* "bumpers" (bumpers also give L / R), "deadzone_l", "deadzone_r" */
+float sdl3vk_input_get(const char *k) {
+    if (!strcmp(k, "bumpers")) return (float)s_bump_too;
+    if (!strcmp(k, "deadzone_l")) return s_dz_l;
+    if (!strcmp(k, "deadzone_r")) return s_dz_r;
+    return 0.0f;
+}
+void sdl3vk_input_set(const char *k, float v) {
+    if (!strcmp(k, "bumpers")) s_bump_too = v != 0.0f;
+    else if (!strcmp(k, "deadzone_l") || !strcmp(k, "deadzone_r")) {
+        v = v < 0.0f ? 0.0f : v > 0.6f ? 0.6f : v;
+        if (k[9] == 'l') s_dz_l = v; else s_dz_r = v;
+    } else return;
+    bind_save();
+}
 /* mouse / keyboard options under the bindings on the Controls page */
 int  sdl3vk_input_opt_count(void) { return 7; }
 void sdl3vk_input_opt_text(int i, char *out, int cap) {

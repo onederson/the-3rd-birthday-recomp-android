@@ -73,6 +73,8 @@ void sr_cheat_text(int i, char *out, int cap) {
     if (!sr_cheat_available(i)) snprintf(out, (size_t)cap, "%s\t(prepare the game again)", k_cheat[i].label);
     else snprintf(out, (size_t)cap, "%s\t%s", k_cheat[i].label, s_on[i] ? "On" : "Off");
 }
+const char *sr_cheat_id(int i) { return i >= 0 && i < NCHEAT ? k_cheat[i].id : ""; }
+int sr_cheat_on(int i) { if (!s_loaded) load(); return i >= 0 && i < NCHEAT && s_on[i]; }
 void sr_cheat_toggle(int i) {
     if (i < 0 || i >= NCHEAT || !sr_cheat_available(i)) return;
     s_on[i] = !s_on[i];

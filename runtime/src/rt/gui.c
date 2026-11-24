@@ -599,6 +599,125 @@ done:
     sdl3vk_menu_show(NULL, 0, 0);
     s_input_block = 1;
 }
+
+#ifdef __ANDROID__
+/* Android: the settings menu is a native panel (SettingsPanel.java) over the paused game. It
+ * gets every setting as JSON; its changes come back through a queue (settings_android.c) and are
+ * applied here, on the game thread. Keys match the JSON's "v" object; "bind:<i>" / "cheat:<i>"
+ * set one controller binding / cheat; "close", "quit", "shot", "bind_reset", "cheats_off". */
+extern int sa_show(const char *json);
+extern int sa_poll(char *key, int cap, float *val);
+extern const char *sdl3vk_bind_id(int a);
+extern int  sdl3vk_bind_pad(int a);
+extern void sdl3vk_bind_set_pad(int a, int pad);
+extern float sdl3vk_input_get(const char *k);
+extern void sdl3vk_input_set(const char *k, float v);
+extern int sr_cheat_count(void); extern int sr_cheat_available(int i);
+extern int sr_cheat_on(int i); extern const char *sr_cheat_id(int i);
+extern void sr_cheat_toggle(int i); extern void sr_cheats_all_off(void);
+extern const char *sr_version(void); extern const char *sr_update_available(void);
+extern void gegpu_set_upscale(int f); extern void gegpu_set_prompts(int v);
+extern void gegpu_set_filter(int ui, int v);
+
+static int settings_json(char *o, int cap) {
+    int n = 0;
+#define J(...) do { if (n < cap) n += snprintf(o + n, (size_t)(cap - n), __VA_ARGS__); } while (0)
+    static int boot_res = -1;
+    if (boot_res < 0) boot_res = sdl3vk_render_scale_cfg();
+    const char *up = sr_update_available();
+    J("{\"ver\":\"%s\",\"upd\":\"%s\",\"scale_now\":%d,\"boot_res\":%d,\"v\":{",
+      sr_version(), up ? up : "", sdl3vk_render_scale(), boot_res);
+    J("\"res\":%d,\"wide\":%d,\"fps60\":%d,\"glow\":%d,\"texfilt\":%d,\"uifilt\":%d,",
+      sdl3vk_render_scale_cfg(), sdl3vk_cfg_get("widescreen", 0) != 0, gegpu_interp_enabled() != 0,
+      sdl3vk_glow() != 0, sdl3vk_cfg_get("tex_filter", 0) % 3, sdl3vk_cfg_get("ui_filter", 0) % 3);
+    {   int u = sdl3vk_cfg_get("tex_upscale", 1); if (u < 2 || u > 4) u = 1;
+        J("\"upscale\":%d,\"showfps\":%d,", u, sdl3vk_show_fps() != 0); }
+    J("\"camstyle\":%d,\"freeaim\":%d,\"analog\":%d,\"camspeed\":%.3f,\"invx\":%d,\"invy\":%d,\"recenter\":%d,",
+      (int)sr_twinstick_setting(SR_TS_STYLE) % 3, sr_twinstick_setting(SR_TS_FREE_AIM) != 0.0f,
+      sr_twinstick_setting(SR_TS_ANALOG_MOVE) != 0.0f, sr_twinstick_setting(SR_TS_SENSITIVITY),
+      sr_twinstick_setting(SR_TS_INVERT_X) != 0.0f, sr_twinstick_setting(SR_TS_INVERT_Y) != 0.0f,
+      sr_twinstick_setting(SR_TS_RECENTER) != 0.0f);
+    J("\"skipintro\":%d,\"prompts\":%d,\"update\":%d,\"bumpers\":%d,\"deadzone_l\":%.2f,\"deadzone_r\":%.2f},",
+      sdl3vk_cfg_get("skip_intro", 0) != 0, sdl3vk_cfg_get("button_prompts", 0) != 0,
+      sdl3vk_cfg_get("update_check", 1) != 0, sdl3vk_input_get("bumpers") != 0.0f,
+      sdl3vk_input_get("deadzone_l"), sdl3vk_input_get("deadzone_r"));
+    J("\"binds\":[");
+    for (int a = 0; a < sdl3vk_bind_count(); a++)
+        J("%s{\"i\":%d,\"id\":\"%s\",\"pad\":%d}", a ? "," : "", a, sdl3vk_bind_id(a), sdl3vk_bind_pad(a));
+    J("],\"cheats\":[");
+    for (int i = 0; i < sr_cheat_count(); i++)
+        J("%s{\"i\":%d,\"id\":\"%s\",\"on\":%d,\"ok\":%d}", i ? "," : "", i, sr_cheat_id(i),
+          sr_cheat_on(i), sr_cheat_available(i));
+    J("]}");
+#undef J
+    return n < cap;
+}
+
+static void settings_apply(const char *k, float v, int *close) {
+    const int iv = (int)(v + (v >= 0.0f ? 0.5f : -0.5f));
+    if (getenv("SR_MENULOG")) fprintf(stderr, "settings: %s = %g\n", k, v);
+    if      (!strcmp(k, "close")) *close = 1;
+    else if (!strcmp(k, "quit")) { sdl3vk_shutdown(); _Exit(0); }
+    else if (!strcmp(k, "shot")) sdl3vk_request_screenshot();
+    else if (!strcmp(k, "res")) sdl3vk_set_render_scale_cfg(iv < 0 ? 0 : iv > 6 ? 6 : iv);
+    else if (!strcmp(k, "wide")) sdl3vk_set_widescreen(iv != 0);
+    else if (!strcmp(k, "fps60")) { gegpu_interp_set(iv != 0); sdl3vk_cfg_set("frame_interpolation", iv != 0); }
+    else if (!strcmp(k, "glow")) sdl3vk_set_glow(iv != 0);
+    else if (!strcmp(k, "texfilt") || !strcmp(k, "uifilt")) {
+        const int ui = k[0] == 'u', f = ((iv % 3) + 3) % 3;
+        sdl3vk_cfg_set(ui ? "ui_filter" : "tex_filter", f); gegpu_set_filter(ui, f);
+    }
+    else if (!strcmp(k, "upscale")) { const int u = iv >= 2 && iv <= 4 ? iv : 1; sdl3vk_cfg_set("tex_upscale", u); gegpu_set_upscale(u); }
+    else if (!strcmp(k, "showfps")) sdl3vk_set_show_fps(iv != 0);
+    else if (!strcmp(k, "camstyle")) sr_twinstick_set(SR_TS_STYLE, (float)(((iv % 3) + 3) % 3));
+    else if (!strcmp(k, "freeaim")) sr_twinstick_set(SR_TS_FREE_AIM, iv != 0);
+    else if (!strcmp(k, "analog")) sr_twinstick_set(SR_TS_ANALOG_MOVE, iv != 0);
+    else if (!strcmp(k, "camspeed")) sr_twinstick_set(SR_TS_SENSITIVITY, v < 0.1f ? 0.1f : v > 5.0f ? 5.0f : v);
+    else if (!strcmp(k, "invx")) sr_twinstick_set(SR_TS_INVERT_X, iv != 0);
+    else if (!strcmp(k, "invy")) sr_twinstick_set(SR_TS_INVERT_Y, iv != 0);
+    else if (!strcmp(k, "recenter")) sr_twinstick_set(SR_TS_RECENTER, iv != 0);
+    else if (!strcmp(k, "skipintro")) sdl3vk_cfg_set("skip_intro", iv != 0);
+    else if (!strcmp(k, "prompts")) { sdl3vk_cfg_set("button_prompts", iv != 0); gegpu_set_prompts(iv != 0); }
+    else if (!strcmp(k, "update")) sdl3vk_cfg_set("update_check", iv != 0);
+    else if (!strcmp(k, "bumpers") || !strcmp(k, "deadzone_l") || !strcmp(k, "deadzone_r")) sdl3vk_input_set(k, v);
+    else if (!strcmp(k, "bind_reset")) sdl3vk_bind_reset();
+    else if (!strcmp(k, "cheats_off")) sr_cheats_all_off();
+    else if (!strncmp(k, "bind:", 5)) sdl3vk_bind_set_pad(atoi(k + 5), iv);
+    else if (!strncmp(k, "cheat:", 6)) {
+        const int i = atoi(k + 6);
+        if ((sr_cheat_on(i) != 0) != (iv != 0)) sr_cheat_toggle(i);
+    }
+    else fprintf(stderr, "settings: unknown key %s\n", k);
+}
+
+/* Returns 0 when the panel could not be opened (the caller shows the built-in menu). */
+static int menu_run_android(uint32_t fbaddr, int fmt, uint32_t stride) {
+    static char json[16384];
+    if (!settings_json(json, sizeof(json))) { fprintf(stderr, "settings: JSON too long\n"); return 0; }
+    fprintf(stderr, "settings: opening the panel (%d bytes)\n", (int)strlen(json));
+    if (!sa_show(json)) return 0;
+    int close = 0, frames = 0;
+    uint64_t last = 0;
+    while (!close) {
+        /* the paused frame under the panel does not change: present it a few times, then only
+         * twice a second (re-presenting at 60 fps kept the GPU near 100% behind a still image) */
+        LARGE_INTEGER c, f; QueryPerformanceCounter(&c); QueryPerformanceFrequency(&f);
+        const uint64_t now_ms = (uint64_t)(c.QuadPart / (f.QuadPart / 1000));
+        if (frames < 3 || now_ms - last >= 500) {
+            int shown = gegpu_present(fbaddr, fmt, stride);
+            if (shown < 0) shown = sdl3vk_present_rgba(s_px);
+            if (shown == 0) { sdl3vk_shutdown(); _Exit(0); }
+            frames++; last = now_ms;
+        } else Sleep(16);
+        (void)sdl3vk_menu_events();                       /* the panel handles Back / its buttons */
+        char k[48]; float v;
+        while (!close && sa_poll(k, sizeof(k), &v)) settings_apply(k, v, &close);
+    }
+    (void)sdl3vk_menu_events();
+    s_input_block = 1;
+    return 1;
+}
+#endif
 #endif
 
 static uint32_t s_last_fb, s_last_stride = 512; static int s_last_fmt = 3, s_last_ok = 0;
@@ -765,7 +884,13 @@ void gui_present(uint32_t fbaddr, int fmt, uint32_t stride) {
                 }
             }
         }
-        if (sdl3vk_menu_events() & SDL3VK_MENU_TOGGLE) { s_fi_phase = 0; menu_run(fbaddr, fmt, stride); }
+        if (sdl3vk_menu_events() & SDL3VK_MENU_TOGGLE) {
+            s_fi_phase = 0;
+#ifdef __ANDROID__
+            if (!menu_run_android(fbaddr, fmt, stride))
+#endif
+            menu_run(fbaddr, fmt, stride);
+        }
         s_buttons = sdl3vk_buttons();
         sdl3vk_analog(&s_lx, &s_ly);
         sdl3vk_rstick(&s_rx, &s_ry);

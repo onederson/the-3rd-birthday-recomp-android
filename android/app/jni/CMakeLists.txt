@@ -33,7 +33,8 @@ set(RT_SRCS
     gpu_sdl3vk/sdl3vk.c gpu_sdl3vk/ge_gpu.c gpu_sdl3vk/texpack_ppsspp.c
     platform/win_compat.c platform/fiber_posix.c
     platform/android/driver_android.c platform/android/h264_android.c
-    platform/android/osk_android.c platform/android/update_android.c)
+    platform/android/osk_android.c platform/android/update_android.c
+    platform/android/settings_android.c)
 list(TRANSFORM RT_SRCS PREPEND "${RT}/")
 
 set(AT3_SRCS atrac atrac3 atrac3plus atrac3plusdec atrac3plusdsp get_bits compat fft mem)
