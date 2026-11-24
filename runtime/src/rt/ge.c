@@ -833,10 +833,12 @@ static uint32_t prim_vtx_addr(uint32_t vbase, uint32_t ibase, int idxfmt, int i,
 typedef struct CVtx CVtx;
 static void ws_clip_x(uint32_t addr, const VFmt *vf, float *x, float *y);
 static float s_draw_ws = 1.0f;   /* x scale for the current draw (1 = untouched) */
+static float s_draw_wsa = 0.0f;  /* ... and its anchor in NDC: -1 left edge, 0 centre, 1 right edge */
+int g_ge_hud_edges = 1;          /* widescreen: HUD pieces move to the nearest screen edge (graphics.cfg hud_edges) */
 static int   s_draw_ws_skip = 0; /* flat draw entirely off the PSP screen: squeezing would show it */
 static int ws_big_on_screen(const VFmt *vf, uint32_t vbase, uint32_t ibase, int idxfmt, int count);
 static void ws_decide(const VFmt *vf, uint32_t vbase, uint32_t ibase, int idxfmt, int count) {
-    s_draw_ws = 1.0f; s_draw_ws_skip = 0; ge.ws_clip = 0;
+    s_draw_ws = 1.0f; s_draw_wsa = 0.0f; s_draw_ws_skip = 0; ge.ws_clip = 0; ge.ws_anchor = 240.0f;
     if (g_ge_ws <= 1.001f || ge.fbw != 512 || (ge.fbp & 0xFFFFFF) >= 0x110000) return;
     if (!vf->through && fabsf(ge.proj[15]) < 1e-6f) {   /* perspective */
         extern volatile int g_drawlog_on;
@@ -880,12 +882,19 @@ static void ws_decide(const VFmt *vf, uint32_t vbase, uint32_t ibase, int idxfmt
     if (wide && (tall || !ge.tex_enable)) return;
     if (hx <= 0.0f || lx >= 480.0f) { s_draw_ws_skip = 1; return; }   /* parked off-screen (sliding HUD) */
     s_draw_ws = 1.0f / g_ge_ws;
+    /* HUD on a wide screen: a piece in the left or right third keeps its distance to that edge of
+     * the screen instead of to the centre (health bottom right, weapon bottom left, radar...). */
+    if (g_ge_hud_edges) {
+        const float cx = (lx + hx) * 0.5f;
+        ge.ws_anchor = cx < 160.0f ? 0.0f : cx > 320.0f ? 480.0f : 240.0f;
+        s_draw_wsa = ge.ws_anchor / 240.0f - 1.0f;
+    }
     ge.ws_clip = 1;   /* what lay off the PSP screen stays hidden (HUD panels parked at the edge) */
 }
 
 static void load_vtx(uint32_t addr, const VFmt *vf, Vtx *o) {
     float pz; read_pos(addr, vf, &o->x, &o->y, &pz);
-    if (s_draw_ws != 1.0f && vf->through) o->x = 240.0f + (o->x - 240.0f) * s_draw_ws;
+    if (s_draw_ws != 1.0f && vf->through) o->x = ge.ws_anchor + (o->x - ge.ws_anchor) * s_draw_ws;
     o->pcx = o->pcy = o->pcz = o->pcw = 0.0f;
     o->z = pz; o->rw = 1.0f; o->fog = 1.0f;
     read_tc(addr, vf, &o->u, &o->v);
@@ -1556,7 +1565,7 @@ static void transform_vtx_clip(uint32_t addr, const VFmt *vf, CVtx *o) {
      * clipw == -cz; orthographic matrices have W row (0,0,0,1), so clipw == 1 and view
      * depth must NOT divide (hangar/menu 3D and overlay quads use ortho). */
     mat44_mul(ge.proj, cx, cy, cz, &o->cx, &o->cy, &o->cz, &o->cw);
-    o->cx *= s_draw_ws;   /* widescreen */
+    o->cx = o->cx * s_draw_ws + s_draw_wsa * (1.0f - s_draw_ws) * o->cw;   /* widescreen (anchored) */
     o->pcx = o->pcy = o->pcz = o->pcw = 0.0f;
     if (skinned && s_skin_prev) {   /* the same vertex through last frame's bones and camera */
         float rx, ry, rz, px = 0, py = 0, pz = 0;
@@ -1571,7 +1580,7 @@ static void transform_vtx_clip(uint32_t addr, const VFmt *vf, CVtx *o) {
         mat43_mul(s_skin_prev->world, px, py, pz, &qx, &qy, &qz);
         mat43_mul(s_skin_prev->view, qx, qy, qz, &vx, &vy, &vz);
         mat44_mul(s_skin_prev->proj, vx, vy, vz, &o->pcx, &o->pcy, &o->pcz, &o->pcw);
-        o->pcx *= s_draw_ws;
+        o->pcx = o->pcx * s_draw_ws + s_draw_wsa * (1.0f - s_draw_ws) * o->pcw;
         if (o->pcw == 0.0f) o->pcw = 1e-9f;
     }
 
@@ -2004,7 +2013,11 @@ static void draw_info_emit(uint32_t op, const VFmt *vf) {
         else memcpy(wb, w4, sizeof(wb));
         m44mul(v4, wb, vw);
         m44mul(ge.proj, vw, d.m);
-        for (int c = 0; c < 4; c++) { d.pv[c * 4] *= s_draw_ws; d.m[c * 4] *= s_draw_ws; }   /* widescreen */
+        for (int c = 0; c < 4; c++) {   /* widescreen: x row scaled, plus the anchor's share of w */
+            const float o = s_draw_wsa * (1.0f - s_draw_ws);
+            d.pv[c * 4] = d.pv[c * 4] * s_draw_ws + o * d.pv[c * 4 + 3];
+            d.m[c * 4]  = d.m[c * 4]  * s_draw_ws + o * d.m[c * 4 + 3];
+        }
         for (int i = 0; i < 6; i++) d.vp[i] = decode_float24(ge.viewport_raw[i]);
         d.off[0] = (float)(ge.offsetx & 0xFFFF) / 16.0f;
         d.off[1] = (float)(ge.offsety & 0xFFFF) / 16.0f;

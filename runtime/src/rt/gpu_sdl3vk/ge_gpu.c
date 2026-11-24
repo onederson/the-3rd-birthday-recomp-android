@@ -1411,9 +1411,11 @@ static void build_state(int persp, int sprite, Batch *b) {
     int ws_x2 = DRAW_W - 1;
     if (g->ws_clip) {   /* widescreen: a squeezed flat draw stays inside the PSP screen's area */
         extern float g_ge_ws;
-        const int half = (int)(240.0f / g_ge_ws);
-        if (sx1 < 240 - half) sx1 = 240 - half;
-        ws_x2 = 240 + half - 1;
+        /* the PSP screen [0, 480) squeezed around the draw's anchor */
+        const float s = 1.0f / g_ge_ws, a = g->ws_anchor;
+        const int x1 = (int)(a - a * s + 0.5f), x2 = (int)(a + (480.0f - a) * s + 0.5f);
+        if (sx1 < x1) sx1 = x1;
+        ws_x2 = x2 - 1;
     }
     int sx2 = g->scis_x2 < ws_x2 ? g->scis_x2 : ws_x2;
     int sy2 = g->scis_y2 < FB_H - 1 ? g->scis_y2 : FB_H - 1;

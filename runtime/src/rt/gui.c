@@ -646,6 +646,7 @@ static int settings_json(char *o, int cap) {
     {   int f = 30;
         if (gegpu_interp_enabled()) { f = sdl3vk_refresh_cfg(); if (f <= 0) f = (int)(sdl3vk_display_hz() + 0.5f); if (f < 60) f = 60; }
         J("\"fps\":%d,", f); }
+    { extern int g_ge_hud_edges; J("\"hudedges\":%d,", g_ge_hud_edges != 0); }
     J("\"res\":%d,\"wide\":%d,\"fps60\":%d,\"glow\":%d,\"texfilt\":%d,\"uifilt\":%d,",
       sdl3vk_render_scale_cfg(), sdl3vk_cfg_get("widescreen", 0) != 0, gegpu_interp_enabled() != 0,
       sdl3vk_glow() != 0, sdl3vk_cfg_get("tex_filter", 0) % 3, sdl3vk_cfg_get("ui_filter", 0) % 3);
@@ -680,6 +681,7 @@ static void settings_apply(const char *k, float v, int *close) {
     else if (!strcmp(k, "shot")) sdl3vk_request_screenshot();
     else if (!strcmp(k, "res")) apply_render_scale(iv < 0 ? 0 : iv > 6 ? 6 : iv);
     else if (!strcmp(k, "wide")) sdl3vk_set_widescreen(iv != 0);
+    else if (!strcmp(k, "hudedges")) { extern int g_ge_hud_edges; g_ge_hud_edges = iv != 0; sdl3vk_cfg_set("hud_edges", iv != 0); }
     else if (!strcmp(k, "fps60")) { gegpu_interp_set(iv != 0); sdl3vk_cfg_set("frame_interpolation", iv != 0); }
     else if (!strcmp(k, "fps")) {           /* 30: the game's own; 60+: in-between frames at that rate */
         gegpu_interp_set(iv > 30); sdl3vk_cfg_set("frame_interpolation", iv > 30);
@@ -839,6 +841,36 @@ static int fi_adapt_drop(void) {
 }
 #endif
 
+#ifdef SR_SDL3VK
+/* High refresh rate on a device that can't keep up (vblanks arrive late, the game and its sound
+ * slow down): one in-between frame fewer per game frame at a time (144 -> 120 -> 90 -> 60 -> 30
+ * fps at the game's 30), and one more again after 15 s without trouble. */
+static int hfr_adapt(int k, uint64_t nvb) {
+    extern float sched_late_fraction(void);
+    static int cap = 99, adapt = -1;
+    static double cool_until = 0.0, calm_since = 0.0;
+    if (adapt < 0) { const char *e = getenv("SR_INTERP_ADAPT"); adapt = !(e && e[0] == '0'); }
+    if (!adapt) return k;
+    LARGE_INTEGER c; QueryPerformanceCounter(&c);
+    const double now_s = (double)c.QuadPart / (double)s_freq.QuadPart;
+    const float late = sched_late_fraction();
+    if (late > 0.25f && now_s >= cool_until && (cap > k ? k : cap) > 1) {
+        cap = (cap > k ? k : cap) - 1;
+        cool_until = now_s + 2.0;                  /* the late average needs ~1 s to settle */
+        fprintf(stderr, "hfr: falling behind (%.0f%% of vblanks late), %d frames per game frame (%.0f fps)\n",
+                late * 100.0f, cap, cap * 59.94 / (double)nvb);
+    }
+    if (late >= 0.02f) calm_since = 0.0;
+    else if (calm_since == 0.0) calm_since = now_s;
+    else if (now_s - calm_since > 15.0 && cap < k) {
+        cap++; calm_since = now_s; cool_until = now_s + 2.0;
+        fprintf(stderr, "hfr: trying %d frames per game frame\n", cap);
+    }
+    return k < cap ? k : cap;
+}
+
+#endif
+
 void gui_present(uint32_t fbaddr, int fmt, uint32_t stride) {
     if (!s_on) return;
     if (stride == 0) stride = 512;
@@ -847,6 +879,7 @@ void gui_present(uint32_t fbaddr, int fmt, uint32_t stride) {
 
 #ifdef SR_SDL3VK
     { extern float g_ge_ws; if (s_sdl3) g_ge_ws = sdl3vk_widescreen_factor(); }   /* next frame's squeeze */
+    { extern int g_ge_hud_edges; static int once = 0; if (s_sdl3 && !once) { once = 1; g_ge_hud_edges = sdl3vk_cfg_get("hud_edges", 1) != 0; } }
     if (s_sdl3) sdl3vk_fps_game_frame();
     { extern uint32_t g_ge_skip_glow, g_ge_glow_buf; g_ge_skip_glow = (s_sdl3 && !sdl3vk_glow()) ? ADDR_GLOW_BUFFER : 0;
       g_ge_glow_buf = ADDR_GLOW_BUFFER; }
@@ -890,7 +923,7 @@ void gui_present(uint32_t fbaddr, int fmt, uint32_t stride) {
             s_fi_phase = 0;
             const double period_s = (double)nvb / 59.94;
             int k = (int)(period_s * sdl3vk_target_hz() + 0.5);
-            if (fi_adapt_drop()) k = 1;
+            k = hfr_adapt(k, nvb);
             if (k < 1) k = 1;
             if (k > GEGPU_HFR_MAX) k = GEGPU_HFR_MAX;
             set ^= 1;

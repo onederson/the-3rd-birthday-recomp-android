@@ -234,6 +234,9 @@ public class SettingsPanel extends FrameLayout {
         choice("wide", L("Proporção", "Aspect ratio"),
                () -> L("Preencher mostra mais cena nas laterais.", "Fill shows more of the scene at the sides."),
                new String[]{ L("Original", "Original"), L("Preencher a tela", "Fill the screen") }, null);
+        toggle("hudedges", L("HUD nas bordas", "HUD at the screen edges"),
+               L("Com Preencher a tela, leva vida, arma e radar para os cantos da tela.",
+                 "With Fill the screen, moves health, weapon and radar to the corners of the screen."));
         {
             // 30 = the game's own frames; 60 and up add in-between frames, up to the display's rate
             java.util.ArrayList<Integer> r = new java.util.ArrayList<>();

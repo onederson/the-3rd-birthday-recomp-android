@@ -236,9 +236,23 @@ public class GameActivity extends SDLActivity implements SettingsPanel.Host {
         hideTouchControls();
     }
 
+    /** Keys whose press reached the game (device id << 16 | key code). Their release must reach
+     *  it too, even when the settings panel opened in between: Select+Start opens the panel, and
+     *  the panel used to swallow the release, so the game saw both held for good and stopped
+     *  reacting to any input. */
+    private final java.util.HashSet<Integer> mGameDown = new java.util.HashSet<>();
+
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
-        if (mSettings != null && mSettings.isOpen()) return mSettings.handleKey(event);
+        final int id = (event.getDeviceId() << 16) | (event.getKeyCode() & 0xFFFF);
+        if (mSettings != null && mSettings.isOpen()) {
+            if (event.getAction() == KeyEvent.ACTION_UP && mGameDown.remove(id))
+                return super.dispatchKeyEvent(event);
+            if (event.getAction() == KeyEvent.ACTION_DOWN && mGameDown.contains(id)) return true;   // auto-repeat
+            return mSettings.handleKey(event);
+        }
+        if (event.getAction() == KeyEvent.ACTION_DOWN) mGameDown.add(id);
+        else if (event.getAction() == KeyEvent.ACTION_UP) mGameDown.remove(id);
         if (isPhysicalController(event.getSource(), event.getDevice())) controllerUsed();
         return super.dispatchKeyEvent(event);
     }
