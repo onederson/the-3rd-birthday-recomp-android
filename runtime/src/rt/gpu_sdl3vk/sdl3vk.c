@@ -965,6 +965,11 @@ int sdl3vk_render_scale(void) {
             int ph = (int)(m->h * (m->pixel_density > 0.0f ? m->pixel_density : 1.0f));
             want = (ph + PSP_H - 1) / PSP_H;
         }
+#ifdef __ANDROID__
+        /* phone GPUs: the game's many render-to-texture passes make 4x (1920x1088) GPU-bound
+         * (Adreno 660: 17 fps at 4x, 24 at 3x, 29 at 2x); 2x still looks sharp on a phone */
+        if (want > 2) want = 2;
+#endif
     }
     if (want < 1) want = 1;
     if (want > 8) want = 8;
@@ -976,6 +981,9 @@ int sdl3vk_render_scale(void) {
 
 int sdl3vk_init(const char *title) {
     if (getenv("SR_VPAD")) SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");   /* tests drive an unfocused window */
+#ifdef __ANDROID__
+    SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");   /* Back opens the settings menu */
+#endif
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
         fprintf(stderr, "sdl3vk: SDL_Init failed: %s\n", SDL_GetError());
         return 0;
@@ -1208,6 +1216,7 @@ static void poll_input(int *quit) {
             if (!ev.key.repeat && ev.key.key == SDLK_F12) s_shot_req = 1;
             /* settings menu: Esc opens/closes it; arrows, Enter/Space/X and Backspace drive it */
             switch (ev.key.key) {
+            case SDLK_AC_BACK:   /* Android Back button / gesture */
             case SDLK_ESCAPE:    if (!ev.key.repeat) { mouse_capture(0); s_menu_ev |= SDL3VK_MENU_TOGGLE; fprintf(stderr, "input: Esc (settings menu)\n"); } break;
             case SDLK_UP:    case SDLK_KP_8: case SDLK_W: s_menu_ev |= SDL3VK_MENU_UP; break;
             case SDLK_DOWN:  case SDLK_KP_2: case SDLK_S: s_menu_ev |= SDL3VK_MENU_DOWN; break;

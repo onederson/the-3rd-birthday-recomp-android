@@ -17,6 +17,8 @@
         android:appCategory="game"
         android:extractNativeLibs="false"
         android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
+        <!-- lets simpleperf / Android Studio profile the release build (no debugger) -->
+        <profileable android:shell="true" />
         <activity
             android:name=".GameActivity"
             android:exported="true"

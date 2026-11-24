@@ -45,7 +45,20 @@ void ctrlsrv_apply(uint32_t *btn, uint8_t *lx, uint8_t *ly) {
     }
 }
 
-#ifdef _WIN32
+#ifdef __ANDROID__
+/* Android: the same channel on the abstract unix socket "t3bctrl" (no INTERNET permission);
+ * from the PC: adb forward tcp:<port> localabstract:t3bctrl */
+#include <stddef.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+#include <pthread.h>
+typedef int SOCKET;
+#define INVALID_SOCKET (-1)
+#define closesocket close
+#endif
+
+#if defined(_WIN32) || defined(__ANDROID__)
 static void reply(SOCKET c, const char *s) { send(c, s, (int)strlen(s), 0); }
 
 static void handle(SOCKET c, char *line) {
@@ -99,6 +112,18 @@ static void handle(SOCKET c, char *line) {
 
 static DWORD WINAPI server(LPVOID p) {
     const int port = (int)(intptr_t)p;
+#ifdef __ANDROID__
+    SOCKET ls = socket(AF_UNIX, SOCK_STREAM, 0);
+    struct sockaddr_un sa = {0};
+    sa.sun_family = AF_UNIX;
+    static const char name[] = "t3bctrl";             /* abstract: sun_path[0] = 0 */
+    memcpy(sa.sun_path + 1, name, sizeof(name) - 1);
+    if (ls < 0 || bind(ls, (struct sockaddr *)&sa,
+                       (socklen_t)(offsetof(struct sockaddr_un, sun_path) + sizeof(name))) || listen(ls, 1)) {
+        fprintf(stderr, "ctrl: cannot listen on @t3bctrl (SR_CTRL=%d)\n", port); return 0;
+    }
+    fprintf(stderr, "ctrl: listening on @t3bctrl (adb forward tcp:%d localabstract:t3bctrl)\n", port);
+#else
     WSADATA w; if (WSAStartup(MAKEWORD(2, 2), &w)) return 0;
     SOCKET ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     struct sockaddr_in sa = {0};
@@ -107,6 +132,7 @@ static DWORD WINAPI server(LPVOID p) {
         fprintf(stderr, "ctrl: cannot listen on 127.0.0.1:%d\n", port); return 0;
     }
     fprintf(stderr, "ctrl: listening on 127.0.0.1:%d\n", port);
+#endif
     for (;;) {
         SOCKET c = accept(ls, NULL, NULL);
         if (c == INVALID_SOCKET) continue;
@@ -132,5 +158,10 @@ void ctrlsrv_start(void) {
     const char *e = getenv("SR_CTRL");
     if (!e || !atoi(e)) return;
     CreateThread(NULL, 0, server, (LPVOID)(intptr_t)atoi(e), 0, NULL);
+#elif defined(__ANDROID__)
+    const char *e = getenv("SR_CTRL");
+    if (!e || !atoi(e)) return;
+    pthread_t t;
+    if (pthread_create(&t, NULL, (void *(*)(void *))server, (void *)(intptr_t)atoi(e)) == 0) pthread_detach(t);
 #endif
 }

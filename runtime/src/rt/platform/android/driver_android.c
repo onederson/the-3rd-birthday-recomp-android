@@ -16,6 +16,7 @@
 #include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -152,6 +153,39 @@ static int unpack_assets(void) {
     return ok;
 }
 
+/* The game, the GE and presentation all run on this one thread (the guest threads are fibers
+ * on it). It is busy well under 100% (it waits for vblank and the GPU), so the scheduler keeps
+ * it on a little core (A55: ~3x slower) and the game drops to under 20 fps. Pin it, and the
+ * threads it creates, to the cores of the faster clusters. SR_CORES=all leaves it alone. */
+static void pin_big_cores(void) {
+    const char *e = getenv("SR_CORES");
+    if (e && !strcmp(e, "all")) return;
+    long n = sysconf(_SC_NPROCESSORS_CONF);
+    if (n <= 0 || n > CPU_SETSIZE) return;
+    long maxf[CPU_SETSIZE] = {0}, lo = 0, hi = 0;
+    for (long c = 0; c < n; c++) {
+        char p[96];
+        snprintf(p, sizeof(p), "/sys/devices/system/cpu/cpu%ld/cpufreq/cpuinfo_max_freq", c);
+        FILE *f = fopen(p, "r");
+        if (f) { if (fscanf(f, "%ld", &maxf[c]) != 1) maxf[c] = 0; fclose(f); }
+        if (maxf[c] && (!lo || maxf[c] < lo)) lo = maxf[c];
+        if (maxf[c] > hi) hi = maxf[c];
+    }
+    if (!lo || lo == hi) return;                     /* one cluster: nothing to choose */
+    cpu_set_t set; CPU_ZERO(&set);
+    char list[128] = ""; size_t len = 0;
+    for (long c = 0; c < n; c++)
+        if (maxf[c] > lo) {
+            CPU_SET(c, &set);
+            len += (size_t)snprintf(list + len, sizeof(list) - len, "%s%ld", len ? "," : "", c);
+            if (len >= sizeof(list)) len = sizeof(list) - 1;
+        }
+    if (sched_setaffinity(0, sizeof(set), &set) == 0)
+        __android_log_print(ANDROID_LOG_INFO, TAG, "game thread on cores %s", list);
+    else
+        __android_log_print(ANDROID_LOG_WARN, TAG, "could not pin to cores %s (errno %d)", list, errno);
+}
+
 static int find_iso(char *out, size_t cap) {
     FILE *f = fopen("launch.cfg", "r");
     if (f) {
@@ -200,6 +234,7 @@ int main(int argc, char **argv) {
         }
         if (ef) fclose(ef);
     }
+    pin_big_cores();
 
     if (!unpack_assets()) return 1;
     char iso[1024];
@@ -242,6 +277,7 @@ int main(int argc, char **argv) {
     if (!sr_lookup(entry)) { fatal("No recompiled function at the entry point."); return 2; }
 
     gui_init("The 3rd Birthday (Android port v" SR_VERSION ")");
+    { extern void ctrlsrv_start(void); ctrlsrv_start(); }   /* SR_CTRL test channel (@t3bctrl) */
     sched_init(&s);
     sched_run(entry, s.r[4], s.r[5]);
     fprintf(stderr, "done (hit_hle=%d)\n", sr_hit_hle);
