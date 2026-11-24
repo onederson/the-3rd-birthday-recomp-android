@@ -160,6 +160,19 @@ static int unpack_assets(void) {
 static void pin_big_cores(void) {
     const char *e = getenv("SR_CORES");
     if (e && !strcmp(e, "all")) return;
+    if (e && *e >= '0' && *e <= '9') {               /* SR_CORES=4,5: exactly these (tests: a
+                                                      * mid-range phone's speed on one A78) */
+        cpu_set_t set; CPU_ZERO(&set);
+        for (const char *p = e; *p; ) {
+            char *end; long c = strtol(p, &end, 10);
+            if (end == p) break;
+            if (c >= 0 && c < CPU_SETSIZE) CPU_SET(c, &set);
+            p = *end ? end + 1 : end;
+        }
+        if (sched_setaffinity(0, sizeof(set), &set) == 0)
+            __android_log_print(ANDROID_LOG_INFO, TAG, "game thread on cores %s (SR_CORES)", e);
+        return;
+    }
     long n = sysconf(_SC_NPROCESSORS_CONF);
     if (n <= 0 || n > CPU_SETSIZE) return;
     long maxf[CPU_SETSIZE] = {0}, lo = 0, hi = 0;

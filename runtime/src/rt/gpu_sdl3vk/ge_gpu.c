@@ -667,7 +667,7 @@ static int submit_pending(void) {
 
 static void stats_tick(void) {
     static unsigned long last_ms = 0;
-    unsigned long now = (unsigned long)(clock() * 1000ull / CLOCKS_PER_SEC);
+    unsigned long now = (unsigned long)(now_us() / 1000u);   /* not clock(): CPU time off Windows */
     if (now - last_ms < 5000) return;
     last_ms = now;
     fprintf(stderr, "GEGPU stats: submits=%lu tris=%lu spr=%lu lines=%lu rtt=%lu snap=%lu "
@@ -1011,9 +1011,19 @@ static uint64_t tex_hash(void) {
  * many palettes in a single frame. Keyed without the CLUT those draws alias one cache
  * entry and ping-pong it — a full CPU decode + GPU upload + queue wait on EVERY draw. */
 static uint64_t clut_hash(void) {
+    /* asked for on every palette draw, but palettes change rarely: a byte-wise FNV over the 2 KB
+     * cost a few microseconds each time, a memcmp against the last one is ~50x cheaper */
+    static uint8_t last[sizeof(s_ge->clutram)]; static uint32_t last_fmt, last_gen; static uint64_t last_h; static int have;
+    if (have && last_fmt == s_ge->clut_fmt &&
+        (last_gen == s_ge->clut_gen || !memcmp(last, s_ge->clutram, sizeof(last)))) {
+        last_gen = s_ge->clut_gen;     /* no GE_LOADCLUT since, or one that loaded the same */
+        return last_h;
+    }
+    last_gen = s_ge->clut_gen;
     uint64_t h = 1469598103934665603ull;
     h = fnv64(h, s_ge->clutram, sizeof(s_ge->clutram));
     h = fnv64(h, &s_ge->clut_fmt, sizeof(s_ge->clut_fmt));
+    memcpy(last, s_ge->clutram, sizeof(last)); last_fmt = s_ge->clut_fmt; last_h = h; have = 1;
     return h;
 }
 

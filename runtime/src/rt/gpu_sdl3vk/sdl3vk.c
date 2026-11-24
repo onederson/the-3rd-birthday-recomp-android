@@ -46,6 +46,18 @@ static VkCommandPool    s_pool;
 static VkCommandBuffer  s_cmd;
 static VkFence          s_fence;
 static VkSemaphore      s_sem_acq, s_sem_done[8];   /* done: one per swapchain image (free again once that image is acquired) */
+/* Presents in flight. s_cmd / s_fence / s_sem_acq point at the current slot's. The CPU used to
+ * wait for each present's blit right after submitting it, so the game thread sat idle while
+ * the GPU finished the frame and CPU and GPU time added up instead of overlapping (on a phone
+ * GPU that is several ms a frame). Now it waits only for the present two frames back. Every
+ * host-written buffer a present reads (staging, labels, menu) is rewritten only after
+ * present_drain(); screenshots wait for their own frame. */
+#define PRESENT_FRAMES 2
+static VkCommandBuffer  s_pcmd[PRESENT_FRAMES];
+static VkFence          s_pfence[PRESENT_FRAMES];   /* created signaled */
+static VkSemaphore      s_psem_acq[PRESENT_FRAMES];
+static int              s_pf = 0;
+static void present_drain(void);
 
 static VkSwapchainKHR s_swap;
 static VkFormat       s_swap_fmt;
@@ -61,6 +73,7 @@ static VkDeviceMemory  s_fbimg_mem;
 static VkImage         s_visimg;           /* visible part of a GE target at render scale */
 static VkDeviceMemory  s_visimg_mem;
 static int             s_scale = 0;        /* internal render scale (sdl3vk_render_scale) */
+static int             s_gpu_modest = 0;   /* Android: below the flagship tier (gpu_is_modest) */
 
 static uint32_t s_buttons;
 static uint8_t  s_lx = 128, s_ly = 128;
@@ -657,6 +670,7 @@ static void font_text_draw(uint32_t *dst, int buf_w, int buf_h,
 static int label_render(Label *L, int px, int accent) {
 #ifdef _WIN32
     if (!strcmp(L->drawn, L->msg) && L->px == px && L->w) return 1;
+    present_drain();                       /* an earlier present may still copy from L->map */
     if (!L->buf) {
         VkBufferCreateInfo bci = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
         bci.size = (VkDeviceSize)TOAST_MAX_W * TOAST_MAX_H * 4;
@@ -710,6 +724,7 @@ static int label_render(Label *L, int px, int accent) {
     return 1;
 #else
     if (!strcmp(L->drawn, L->msg) && L->px == px && L->w) return 1;
+    present_drain();                       /* an earlier present may still copy from L->map */
     if (!init_fonts()) return 0;
     if (!L->buf) {
         VkBufferCreateInfo bci = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
@@ -824,6 +839,7 @@ void sdl3vk_menu_show(const char *const *lines, int n, int sel) {
 static int menu_render(int px) {
 #ifdef _WIN32
     if (!s_menu_dirty && s_menu_px == px && s_menu_w) return 1;
+    present_drain();                       /* an earlier present may still copy from s_menu_map */
     if (!s_menu_buf) {
         VkBufferCreateInfo bci = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
         bci.size = (VkDeviceSize)MENU_MAX_W * MENU_MAX_H * 4;
@@ -895,6 +911,7 @@ static int menu_render(int px) {
     return 1;
 #else
     if (!s_menu_dirty && s_menu_px == px && s_menu_w) return 1;
+    present_drain();                       /* an earlier present may still copy from s_menu_map */
     if (!init_fonts()) return 0;
     if (!s_menu_buf) {
         VkBufferCreateInfo bci = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
@@ -1261,6 +1278,30 @@ void sdl3vk_cfg_set(const char *key, int v) {
 int sdl3vk_render_scale_cfg(void) { return sdl3vk_cfg_get("render_scale", 0); }
 void sdl3vk_set_render_scale_cfg(int v) { sdl3vk_cfg_set("render_scale", v); }
 
+#ifdef __ANDROID__
+/* Phone GPUs below the flagship tier (Adreno 618 in a Galaxy A71 / Snapdragon 730, Mali G5x-G7x,
+ * PowerVR): a third of an Adreno 660's throughput or less and much less memory bandwidth, which
+ * the game's render-to-texture passes need most. 2x already keeps an Adreno 660 a third busy,
+ * so these get 1x on "auto" (the menu still offers 2x and more). */
+static int gpu_is_modest(const char *name) {
+    const char *a = SDL_strcasestr(name, "Adreno");
+    if (a) {
+        while (*a && (*a < '0' || *a > '9')) a++;
+        const int n = SDL_atoi(a);
+        if (n >= 700) return 0;                     /* 7xx / 8xx */
+        return n < 640;                             /* 640 (SD855) and up: 2x */
+    }
+    const char *m = SDL_strcasestr(name, "Mali-G");
+    if (m) {
+        const int n = SDL_atoi(m + 6);
+        if (n >= 610) return 0;                     /* G610 / G615 / G710 and newer */
+        return !(n == 78 || n == 77 || n == 76);    /* Bifrost / Valhall flagships */
+    }
+    if (SDL_strcasestr(name, "Xclipse") || SDL_strcasestr(name, "Immortalis")) return 0;
+    return 1;                                       /* PowerVR and unknown: play safe */
+}
+#endif
+
 int sdl3vk_render_scale(void) {
     if (s_scale > 0) return s_scale;
     int want = 0;
@@ -1289,6 +1330,7 @@ int sdl3vk_render_scale(void) {
         /* phone GPUs: the game's many render-to-texture passes make 4x (1920x1088) GPU-bound
          * (Adreno 660: 17 fps at 4x, 24 at 3x, 29 at 2x); 2x still looks sharp on a phone */
         if (want > 2) want = 2;
+        if (s_gpu_modest) want = 1;
 #endif
     }
     if (want < 1) want = 1;
@@ -1385,6 +1427,10 @@ int sdl3vk_init(const char *title) {
         VkPhysicalDeviceProperties pp;
         vkGetPhysicalDeviceProperties(s_pdev, &pp);
         fprintf(stderr, "sdl3vk: using %s\n", pp.deviceName);
+#ifdef __ANDROID__
+        s_gpu_modest = gpu_is_modest(pp.deviceName);
+        if (s_gpu_modest) fprintf(stderr, "sdl3vk: modest GPU: automatic render scale 1x\n");
+#endif
     }
 
     float prio = 1.0f;
@@ -1424,13 +1470,17 @@ int sdl3vk_init(const char *title) {
     VkCommandBufferAllocateInfo cbi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
     cbi.commandPool = s_pool;
     cbi.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    cbi.commandBufferCount = 1;
-    VK_TRY(vkAllocateCommandBuffers(s_dev, &cbi, &s_cmd));
+    cbi.commandBufferCount = PRESENT_FRAMES;
+    VK_TRY(vkAllocateCommandBuffers(s_dev, &cbi, s_pcmd));
 
     VkFenceCreateInfo fci = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
-    VK_TRY(vkCreateFence(s_dev, &fci, NULL, &s_fence));
+    fci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
     VkSemaphoreCreateInfo sci2 = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
-    VK_TRY(vkCreateSemaphore(s_dev, &sci2, NULL, &s_sem_acq));
+    for (int i = 0; i < PRESENT_FRAMES; i++) {
+        VK_TRY(vkCreateFence(s_dev, &fci, NULL, &s_pfence[i]));
+        VK_TRY(vkCreateSemaphore(s_dev, &sci2, NULL, &s_psem_acq[i]));
+    }
+    s_cmd = s_pcmd[0]; s_fence = s_pfence[0]; s_sem_acq = s_psem_acq[0];
     for (int i = 0; i < 8; i++) VK_TRY(vkCreateSemaphore(s_dev, &sci2, NULL, &s_sem_done[i]));
 
     /* Persistently-mapped upload buffer + the device-local blit source image. */
@@ -1789,6 +1839,10 @@ static int present_common(VkImage src, int srcw, int srch, int do_upload) {
     if (quit) return 0;
 
     for (int attempt = 0; attempt < 2; attempt++) {
+        /* this slot's previous present (two frames back) must be done before its command
+         * buffer and acquire semaphore are reused */
+        s_cmd = s_pcmd[s_pf]; s_fence = s_pfence[s_pf]; s_sem_acq = s_psem_acq[s_pf];
+        vkWaitForFences(s_dev, 1, &s_fence, VK_TRUE, UINT64_MAX);
         uint32_t idx = 0;
         VkResult ar = vkAcquireNextImageKHR(s_dev, s_swap, UINT64_MAX, s_sem_acq,
                                             VK_NULL_HANDLE, &idx);
@@ -1807,8 +1861,8 @@ static int present_common(VkImage src, int srcw, int srch, int do_upload) {
         if (do_upload) {
             /* staging buffer -> fb image */
             barrier(s_cmd, s_fbimg, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                    0, VK_ACCESS_TRANSFER_WRITE_BIT,
-                    VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+                    0, VK_ACCESS_TRANSFER_WRITE_BIT,   /* after the previous present's reads */
+                    VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
             VkBufferImageCopy bic = {0};
             bic.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
             bic.imageSubresource.layerCount = 1;
@@ -1824,8 +1878,8 @@ static int present_common(VkImage src, int srcw, int srch, int do_upload) {
              * clamps at the image edge, not the region's), so copy the visible part 1:1 into
              * the visible-size image first and scale from that. */
             barrier(s_cmd, s_visimg, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                    0, VK_ACCESS_TRANSFER_WRITE_BIT,
-                    VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+                    0, VK_ACCESS_TRANSFER_WRITE_BIT,   /* after the previous present's reads */
+                    VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
             VkImageBlit cp = {0};
             cp.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
             cp.srcSubresource.layerCount = 1;
@@ -1898,7 +1952,9 @@ static int present_common(VkImage src, int srcw, int srch, int do_upload) {
         si.pCommandBuffers = &s_cmd;
         si.signalSemaphoreCount = 1;
         si.pSignalSemaphores = &s_sem_done[idx];
+        vkResetFences(s_dev, 1, &s_fence);
         vkQueueSubmit(s_queue, 1, &si, s_fence);
+        s_pf = (s_pf + 1) % PRESENT_FRAMES;
 
         VkPresentInfoKHR pi = { VK_STRUCTURE_TYPE_PRESENT_INFO_KHR };
         pi.waitSemaphoreCount = 1;
@@ -1908,9 +1964,10 @@ static int present_common(VkImage src, int srcw, int srch, int do_upload) {
         pi.pImageIndices = &idx;
         VkResult pr = vkQueuePresentKHR(s_queue, &pi);
 
-        vkWaitForFences(s_dev, 1, &s_fence, VK_TRUE, UINT64_MAX);
-        vkResetFences(s_dev, 1, &s_fence);
-        shot_save();
+        if (s_shot_pending) {              /* the copy into s_shot_buf must have run */
+            vkWaitForFences(s_dev, 1, &s_fence, VK_TRUE, UINT64_MAX);
+            shot_save();
+        }
         /* SR_PACELOG=1: every 5 s, how many frames reached the screen and how evenly */
         {
             static int on = -1;
@@ -1939,7 +1996,12 @@ static int present_common(VkImage src, int srcw, int srch, int do_upload) {
     return 1;
 }
 
+static void present_drain(void) {
+    if (s_pfence[0]) vkWaitForFences(s_dev, PRESENT_FRAMES, s_pfence, VK_TRUE, UINT64_MAX);
+}
+
 int sdl3vk_present_rgba(const uint32_t *px) {
+    present_drain();                       /* an earlier present may still copy from staging */
     memcpy(s_staging_map, px, PSP_W * PSP_H * 4);
     return present_common(s_fbimg, PSP_W, PSP_H, 1);
 }
@@ -1957,9 +2019,11 @@ void sdl3vk_shutdown(void) {
     if (s_fbimg_mem)   vkFreeMemory(s_dev, s_fbimg_mem, NULL);
     if (s_staging)     vkDestroyBuffer(s_dev, s_staging, NULL);
     if (s_staging_mem) vkFreeMemory(s_dev, s_staging_mem, NULL);
-    if (s_sem_acq)     vkDestroySemaphore(s_dev, s_sem_acq, NULL);
+    for (int i = 0; i < PRESENT_FRAMES; i++) {
+        if (s_psem_acq[i]) vkDestroySemaphore(s_dev, s_psem_acq[i], NULL);
+        if (s_pfence[i])   vkDestroyFence(s_dev, s_pfence[i], NULL);
+    }
     for (int i = 0; i < 8; i++) if (s_sem_done[i]) vkDestroySemaphore(s_dev, s_sem_done[i], NULL);
-    if (s_fence)       vkDestroyFence(s_dev, s_fence, NULL);
     if (s_pool)        vkDestroyCommandPool(s_dev, s_pool, NULL);
     if (s_dev)         vkDestroyDevice(s_dev, NULL);
     if (s_surf)        vkDestroySurfaceKHR(s_inst, s_surf, NULL);

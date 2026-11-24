@@ -31,8 +31,16 @@
 #include <stdlib.h>
 #include <time.h>
 
-/* Wall-clock ms (MinGW clock() is wall time with CLOCKS_PER_SEC=1000). */
-static unsigned long wall_ms(void) { return (unsigned long)(clock() * 1000ull / CLOCKS_PER_SEC); }
+/* Wall-clock ms. (MinGW clock() is wall time, but elsewhere clock() is process CPU time, a real
+ * syscall on Android: it cost ~3% of the game thread when it was called around every list.) */
+static unsigned long wall_ms(void) {
+#ifdef _WIN32
+    return (unsigned long)(clock() * 1000ull / CLOCKS_PER_SEC);
+#else
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (unsigned long)ts.tv_sec * 1000ul + (unsigned long)(ts.tv_nsec / 1000000);
+#endif
+}
 
 /* ---- command numbers (subset) ---- */
 enum {
@@ -1264,6 +1272,52 @@ static float c8f(uint32_t col, int chan) { return (float)((col >> (chan*8)) & 0x
 /* Per-vertex lighting in world space: emissive + scene ambient, plus per-light
  * ambient/diffuse/specular for up to 4 directional/point lights (spot treated as point).
  * Material colours come from the registers or the vertex colour per MATERIALUPDATE bits. */
+/* Lighting state that is constant within a draw, decoded once per draw (tl_setup, from
+ * draw_prim) instead of once per vertex: register colours as floats, directional lights'
+ * normalized direction and Blinn half vector. Same float operations in the same order as the
+ * per-vertex version, so the results are bit-identical. */
+static float s_tl_att[4][3];       /* per enabled light: attenuation coefficients */
+typedef struct {
+    int comp, type;
+    float lx, ly, lz;              /* point/spot: position; directional: normalized direction */
+    float hx, hy, hz, hd;          /* directional: half vector (l + eye) and its length */
+    float acol[3], dcol[3], scol[3];
+} TlLight;
+static struct {
+    float emis[3], amb[3], mat_a[3], mat_d[3], mat_s[3];
+    int nl; TlLight l[4];
+} s_tl;
+
+static void tl_setup(void) {
+    for (int c = 0; c < 3; c++) {
+        s_tl.emis[c] = c8f(ge.mat_emissive, c); s_tl.amb[c] = c8f(ge.amb_color, c);
+        s_tl.mat_a[c] = c8f(ge.material, c); s_tl.mat_d[c] = c8f(ge.mat_diffuse, c);
+        s_tl.mat_s[c] = c8f(ge.mat_specular, c);
+    }
+    s_tl.nl = 0;
+    if (!ge.lighting_enable) return;
+    for (int i = 0; i < 4; i++) {
+        if (!ge.light_on[i]) continue;
+        TlLight *L = &s_tl.l[s_tl.nl++];
+        L->comp = (int)(ge.light_type[i] & 3);
+        L->type = (int)((ge.light_type[i] >> 8) & 3);
+        L->lx = ge.light_pos[i][0]; L->ly = ge.light_pos[i][1]; L->lz = ge.light_pos[i][2];
+        if (L->type == 0) {
+            float d = sqrtf(L->lx*L->lx + L->ly*L->ly + L->lz*L->lz);
+            if (d > 0.0f) { L->lx/=d; L->ly/=d; L->lz/=d; }
+            L->hx = L->lx; L->hy = L->ly; L->hz = L->lz + 1.0f;
+            L->hd = sqrtf(L->hx*L->hx + L->hy*L->hy + L->hz*L->hz);
+        }
+        for (int c = 0; c < 3; c++) {
+            L->acol[c] = c8f(ge.light_acol[i], c); L->dcol[c] = c8f(ge.light_dcol[i], c);
+            L->scol[c] = c8f(ge.light_scol[i], c);
+        }
+        s_tl_att[s_tl.nl - 1][0] = ge.light_att[i][0];
+        s_tl_att[s_tl.nl - 1][1] = ge.light_att[i][1];
+        s_tl_att[s_tl.nl - 1][2] = ge.light_att[i][2];
+    }
+}
+
 static void light_vertex(float wx, float wy, float wz, float nx, float ny, float nz,
                          int vr, int vg, int vb, int va, int *lr, int *lg, int *lb, int *la) {
     float vrf = vr*(1.0f/255.0f), vgf = vg*(1.0f/255.0f), vbf = vb*(1.0f/255.0f);
@@ -1274,51 +1328,48 @@ static void light_vertex(float wx, float wy, float wz, float nx, float ny, float
     *la = clamp8((maa * ge.amb_alpha + 127) / 255);
     float mar, mag, mab, mdr, mdg, mdb, msr, msg, msb;
     if (ge.mat_update & 1) { mar=vrf; mag=vgf; mab=vbf; }
-    else { mar=c8f(ge.material,0); mag=c8f(ge.material,1); mab=c8f(ge.material,2); }
+    else { mar=s_tl.mat_a[0]; mag=s_tl.mat_a[1]; mab=s_tl.mat_a[2]; }
     if (ge.mat_update & 2) { mdr=vrf; mdg=vgf; mdb=vbf; }
-    else { mdr=c8f(ge.mat_diffuse,0); mdg=c8f(ge.mat_diffuse,1); mdb=c8f(ge.mat_diffuse,2); }
+    else { mdr=s_tl.mat_d[0]; mdg=s_tl.mat_d[1]; mdb=s_tl.mat_d[2]; }
     if (ge.mat_update & 4) { msr=vrf; msg=vgf; msb=vbf; }
-    else { msr=c8f(ge.mat_specular,0); msg=c8f(ge.mat_specular,1); msb=c8f(ge.mat_specular,2); }
+    else { msr=s_tl.mat_s[0]; msg=s_tl.mat_s[1]; msb=s_tl.mat_s[2]; }
 
-    float r = c8f(ge.mat_emissive,0) + c8f(ge.amb_color,0)*mar;
-    float g = c8f(ge.mat_emissive,1) + c8f(ge.amb_color,1)*mag;
-    float b = c8f(ge.mat_emissive,2) + c8f(ge.amb_color,2)*mab;
+    float r = s_tl.emis[0] + s_tl.amb[0]*mar;
+    float g = s_tl.emis[1] + s_tl.amb[1]*mag;
+    float b = s_tl.emis[2] + s_tl.amb[2]*mab;
 
-    for (int i = 0; i < 4; i++) {
-        if (!ge.light_on[i]) continue;
-        int comp = (int)(ge.light_type[i] & 3);
-        int type = (int)((ge.light_type[i] >> 8) & 3);
-        float lx = ge.light_pos[i][0], ly = ge.light_pos[i][1], lz = ge.light_pos[i][2];
+    for (int i = 0; i < s_tl.nl; i++) {
+        const TlLight *L = &s_tl.l[i];
+        const int comp = L->comp;
+        float lx = L->lx, ly = L->ly, lz = L->lz;
         float att = 1.0f;
-        if (type != 0) {  /* point/spot: light vector from vertex, distance attenuation */
+        if (L->type != 0) {  /* point/spot: light vector from vertex, distance attenuation */
             lx -= wx; ly -= wy; lz -= wz;
             float d2 = lx*lx + ly*ly + lz*lz;
             float d = sqrtf(d2);
-            float den = ge.light_att[i][0] + ge.light_att[i][1]*d + ge.light_att[i][2]*d2;
+            float den = s_tl_att[i][0] + s_tl_att[i][1]*d + s_tl_att[i][2]*d2;
             att = den > 0.0f ? clampf01(1.0f/den) : 1.0f;
             if (d > 0.0f) { lx/=d; ly/=d; lz/=d; }
-        } else {          /* directional: position register holds the direction */
-            float d = sqrtf(lx*lx + ly*ly + lz*lz);
-            if (d > 0.0f) { lx/=d; ly/=d; lz/=d; }
-        }
+        }                    /* directional: normalized in tl_setup */
         float ndl = nx*lx + ny*ly + nz*lz;
         if (ndl < 0.0f) ndl = 0.0f;
         if (comp == 2 && ge.spec_coef > 0.0f) ndl = powf(ndl, ge.spec_coef);   /* powered diffuse */
 
-        r += att*(c8f(ge.light_acol[i],0)*mar + c8f(ge.light_dcol[i],0)*mdr*ndl);
-        g += att*(c8f(ge.light_acol[i],1)*mag + c8f(ge.light_dcol[i],1)*mdg*ndl);
-        b += att*(c8f(ge.light_acol[i],2)*mab + c8f(ge.light_dcol[i],2)*mdb*ndl);
+        r += att*(L->acol[0]*mar + L->dcol[0]*mdr*ndl);
+        g += att*(L->acol[1]*mag + L->dcol[1]*mdg*ndl);
+        b += att*(L->acol[2]*mab + L->dcol[2]*mdb*ndl);
 
         if ((comp & 1) && ndl > 0.0f) {  /* specular, Blinn half-vector with eye (0,0,1) */
-            float hx=lx, hy=ly, hz=lz+1.0f;
-            float hd = sqrtf(hx*hx + hy*hy + hz*hz);
+            float hx, hy, hz, hd;
+            if (L->type == 0) { hx = L->hx; hy = L->hy; hz = L->hz; hd = L->hd; }
+            else { hx=lx; hy=ly; hz=lz+1.0f; hd = sqrtf(hx*hx + hy*hy + hz*hz); }
             if (hd > 0.0f) {
                 float ndh = (nx*hx + ny*hy + nz*hz) / hd;
                 if (ndh > 0.0f) {
                     float s = ge.spec_coef > 0.0f ? powf(ndh, ge.spec_coef) : ndh;
-                    r += att*c8f(ge.light_scol[i],0)*msr*s;
-                    g += att*c8f(ge.light_scol[i],1)*msg*s;
-                    b += att*c8f(ge.light_scol[i],2)*msb*s;
+                    r += att*L->scol[0]*msr*s;
+                    g += att*L->scol[1]*msg*s;
+                    b += att*L->scol[2]*msb*s;
                 }
             }
         }
@@ -1590,9 +1641,10 @@ static void transform_vtx_clip(uint32_t addr, const VFmt *vf, CVtx *o) {
         float zw = o->cz / o->cw;
         if (zw >= zoutside) o->ozp = 1;
         else if (-zw >= zoutside) o->ozn = 1;
-        float sx = o->cx * decode_float24(ge.viewport_raw[0]) / o->cw + decode_float24(ge.viewport_raw[3]);
-        float sy = o->cy * decode_float24(ge.viewport_raw[1]) / o->cw + decode_float24(ge.viewport_raw[4]);
-        float sz = o->cz * decode_float24(ge.viewport_raw[2]) / o->cw + decode_float24(ge.viewport_raw[5]);
+        const float iw = 1.0f / o->cw;   /* one divide, not three (hot: every vertex) */
+        float sx = o->cx * decode_float24(ge.viewport_raw[0]) * iw + decode_float24(ge.viewport_raw[3]);
+        float sy = o->cy * decode_float24(ge.viewport_raw[1]) * iw + decode_float24(ge.viewport_raw[4]);
+        float sz = o->cz * decode_float24(ge.viewport_raw[2]) * iw + decode_float24(ge.viewport_raw[5]);
         o->sx = sx; o->sy = sy; o->sz = sz;
         const float SB = 4095.0f + 15.5f / 16.0f;
         if (ge.depth_clip) {
@@ -1605,6 +1657,55 @@ static void transform_vtx_clip(uint32_t addr, const VFmt *vf, CVtx *o) {
 
 /* Smallest clip-space w kept by the near clipper. */
 #define NEAR_W 1e-3f
+
+/* Per-draw cache of transformed vertices. Triangle strips and fans share each vertex between up
+ * to three triangles and indexed lists reuse them freely; transforming per triangle corner did
+ * the same skinning / lighting work ~3 times (transform_vtx_clip was ~20% of the game thread on
+ * a phone). Everything transform_vtx_clip reads is constant within one draw. Entries are valid
+ * while their tag equals the current generation, so nothing is cleared between draws. */
+static CVtx *s_xc; static uint32_t *s_xc_tag; static uint32_t s_xc_cap, s_xc_gen;
+static uint32_t s_xc_lo;          /* indexed: smallest index of the draw (key = index - lo) */
+static int s_xc_on;               /* 0: transform every corner (range too big / no memory) */
+
+static void xc_begin(uint32_t ibase, int idxfmt, int count) {
+    s_xc_on = 0;
+    if (count < 3) return;
+    uint32_t lo = 0, n = (uint32_t)count;
+    if (idxfmt) {
+        uint32_t hi = 0; lo = 0xFFFFFFFFu;
+        for (int i = 0; i < count; i++) {
+            const uint32_t v = index_value(ibase, idxfmt, i);
+            if (v < lo) lo = v;
+            if (v > hi) hi = v;
+        }
+        n = hi - lo + 1;
+        if (n > (uint32_t)count * 4u + 1024u) return;   /* sparse: the tags would cost more */
+    }
+    if (n > s_xc_cap) {
+        uint32_t cap = s_xc_cap ? s_xc_cap : 4096;
+        while (cap < n) cap *= 2;
+        CVtx *c = realloc(s_xc, (size_t)cap * sizeof(CVtx));
+        if (!c) return;
+        s_xc = c;
+        uint32_t *t = realloc(s_xc_tag, (size_t)cap * sizeof(uint32_t));
+        if (!t) return;
+        memset(t + s_xc_cap, 0, (size_t)(cap - s_xc_cap) * sizeof(uint32_t));
+        s_xc_tag = t; s_xc_cap = cap;
+    }
+    if (++s_xc_gen == 0) { memset(s_xc_tag, 0, (size_t)s_xc_cap * sizeof(uint32_t)); s_xc_gen = 1; }
+    s_xc_lo = lo; s_xc_on = 1;
+}
+
+static void xc_vtx(uint32_t vbase, uint32_t ibase, int idxfmt, int i, const VFmt *vf, CVtx *o) {
+    if (!s_xc_on) { transform_vtx_clip(prim_vtx_addr(vbase, ibase, idxfmt, i, vf->stride), vf, o); return; }
+    const uint32_t vi = idxfmt ? index_value(ibase, idxfmt, i) : (uint32_t)i;
+    const uint32_t k = vi - s_xc_lo;
+    if (s_xc_tag[k] != s_xc_gen) {
+        transform_vtx_clip(vbase + vi * (uint32_t)vf->stride, vf, &s_xc[k]);
+        s_xc_tag[k] = s_xc_gen;
+    }
+    *o = s_xc[k];
+}
 
 /* Perspective divide + viewport: clip-space vertex (cw > 0 required) → screen vertex. */
 static void project_cvtx(const CVtx *c, Vtx *o) {
@@ -1886,6 +1987,7 @@ static void draw_prim(uint32_t op) {
     int type = (op >> 16) & 7;
     int count = op & 0xFFFF;
     VFmt vf; decode_vtype(ge.vtype, &vf);
+    tl_setup();                        /* per-draw lighting constants (transform_vtx_clip) */
     ws_decide(&vf, ge.vaddr, ge.iaddr, (ge.vtype >> 11) & 3, count);
     draw_info_emit(op, &vf);
     /* SR_DRAWLOG=<frame>[,<frame>...]: print the target/texture/blend state of every prim drawn
@@ -2230,15 +2332,16 @@ static void draw_prim(uint32_t op) {
                     roffx, roffy, ge.scis_x1, ge.scis_y1, ge.scis_x2, ge.scis_y2,
                     ge.world[9], ge.world[10], ge.world[11], ge.view[9], ge.view[10], ge.view[11]);
         }
+        xc_begin(ibase, idxfmt, count);
         for (int i = 2; i < count; i++) {
             int i0, i1, i2;
             if      (type == 3) { if (i%3!=2) continue; i0=i-2; i1=i-1; i2=i; }
             else if (type == 4) { i0=i-2; i1=i-1; i2=i; }
             else                { i0=0;   i1=i-1; i2=i; }
             CVtx cv[3], cl[4];
-            transform_vtx_clip(prim_vtx_addr(vbase,ibase,idxfmt,i0,vf.stride),&vf,&cv[0]);
-            transform_vtx_clip(prim_vtx_addr(vbase,ibase,idxfmt,i1,vf.stride),&vf,&cv[1]);
-            transform_vtx_clip(prim_vtx_addr(vbase,ibase,idxfmt,i2,vf.stride),&vf,&cv[2]);
+            xc_vtx(vbase,ibase,idxfmt,i0,&vf,&cv[0]);
+            xc_vtx(vbase,ibase,idxfmt,i1,&vf,&cv[1]);
+            xc_vtx(vbase,ibase,idxfmt,i2,&vf,&cv[2]);
 
             /* Culling via submission order (PPSSPP TransformUnit::SendTriangle): the
              * rasterizer keeps only positive-winding triangles, so cull mode 0 (CW front)
@@ -2461,6 +2564,7 @@ void ge_run_list(uint32_t addr) {
 }
 
 int ge_run_ctx(GeListCtx *c) {
+    if (s_stat_on <= 0) return ge_run_list_inner(c);     /* the timing only feeds SR_GESTAT */
     unsigned long t0 = wall_ms();
     int done = ge_run_list_inner(c);
     s_ge_ms_acc += wall_ms() - t0;

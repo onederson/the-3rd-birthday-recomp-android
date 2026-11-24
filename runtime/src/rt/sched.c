@@ -203,9 +203,24 @@ uint64_t sched_cur_cpu_us(void) {
 
 static uint64_t s_idle_us = 0;       /* host time the scheduler spent sleeping (SR_SCHEDSTAT) */
 
+#ifndef _WIN32
+#include <errno.h>
+#include <time.h>
+/* QPC is CLOCK_MONOTONIC in ns here (win_compat): sleep straight to the absolute deadline. The
+ * hrtimer wakes within ~0.1 ms, so there is no need for the Windows "sleep short, then spin on
+ * the clock" dance -- which on Android kept a big core busy reading the clock for ~10% of the
+ * game thread's time (heat, and lower sustained clocks on weaker phones). */
+static void sleep_until_qpc(double target) {
+    const long long t = (long long)target;
+    struct timespec ts = { (time_t)(t / 1000000000LL), (long)(t % 1000000000LL) };
+    while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL) == EINTR) {}
+}
+#endif
+
 /* Sleep (host) until the virtual clock reaches target_us. Real-time mode only. */
 static void sleep_until_us(uint64_t target_us) {
     const uint64_t t0 = qpc_us();
+#ifdef _WIN32
     for (;;) {
         uint64_t now = qpc_us();
         if (now >= target_us) break;
@@ -214,6 +229,10 @@ static void sleep_until_us(uint64_t target_us) {
         else if (d > 300) Sleep(1);
         /* else spin out the remainder via the loop */
     }
+#else
+    if (t0 < target_us)
+        sleep_until_qpc((double)s_qpc0 + (double)target_us * (double)s_qfreq.QuadPart / 1e6);
+#endif
     s_idle_us += qpc_us() - t0;
     vtime_refresh();
 }
@@ -242,8 +261,14 @@ static void vblank_pace(void) {
     if (s_vbl_next > (double)now.QuadPart) {
         const uint64_t t0 = qpc_us();
         double ms = (s_vbl_next - (double)now.QuadPart) * 1000.0 / (double)s_qfreq.QuadPart;
+#ifdef _WIN32
         if (ms > 2.0) Sleep((DWORD)(ms - 1.0));
         do { QueryPerformanceCounter(&now); } while ((double)now.QuadPart < s_vbl_next);
+#else
+        (void)ms;
+        sleep_until_qpc(s_vbl_next);
+        QueryPerformanceCounter(&now);
+#endif
         s_idle_us += qpc_us() - t0;
     }
     s_vbl_next += period;
