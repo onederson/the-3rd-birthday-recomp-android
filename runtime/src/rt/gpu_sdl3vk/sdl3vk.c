@@ -473,6 +473,176 @@ void sdl3vk_toast(const char *msg, int ms) {
     s_toast_until = SDL_GetTicks() + (Uint64)(ms > 0 ? ms : 2500);
 }
 
+#ifndef _WIN32
+#define STB_TRUETYPE_IMPLEMENTATION
+#include "../../../third_party/stb/stb_truetype.h"
+#define STBI_ONLY_PNG
+#define STB_IMAGE_IMPLEMENTATION
+#include "../../../third_party/stb/stb_image.h"
+#define STB_IMAGE_WRITE_IMPLEMENTATION
+#include "../../../third_party/stb/stb_image_write.h"
+
+static unsigned char *s_font_reg_data = NULL;
+static unsigned char *s_font_bold_data = NULL;
+static stbtt_fontinfo s_font_reg;
+static stbtt_fontinfo s_font_bold;
+static int s_fonts_ready = 0; /* 0 = uninitialized, 1 = ready, -1 = failed */
+
+static unsigned char *read_entire_file(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
+    long sz = ftell(f);
+    if (sz <= 0) { fclose(f); return NULL; }
+    if (fseek(f, 0, SEEK_SET) != 0) { fclose(f); return NULL; }
+    unsigned char *buf = (unsigned char *)malloc((size_t)sz);
+    if (!buf) { fclose(f); return NULL; }
+    if (fread(buf, 1, (size_t)sz, f) != (size_t)sz) {
+        free(buf);
+        fclose(f);
+        return NULL;
+    }
+    fclose(f);
+    return buf;
+}
+
+static int init_fonts(void) {
+    if (s_fonts_ready != 0) return s_fonts_ready > 0;
+
+    s_font_reg_data = read_entire_file("/system/fonts/Roboto-Regular.ttf");
+    if (!s_font_reg_data) {
+        s_font_reg_data = read_entire_file("/system/fonts/DroidSans.ttf");
+    }
+    if (!s_font_reg_data) {
+        fprintf(stderr, "sdl3vk: failed to open system font (/system/fonts/Roboto-Regular.ttf, /system/fonts/DroidSans.ttf)\n");
+        s_fonts_ready = -1;
+        return 0;
+    }
+    if (!stbtt_InitFont(&s_font_reg, s_font_reg_data, stbtt_GetFontOffsetForIndex(s_font_reg_data, 0))) {
+        fprintf(stderr, "sdl3vk: failed to init system font\n");
+        free(s_font_reg_data);
+        s_font_reg_data = NULL;
+        s_fonts_ready = -1;
+        return 0;
+    }
+
+    s_font_bold_data = read_entire_file("/system/fonts/DroidSans-Bold.ttf");
+    if (s_font_bold_data && stbtt_InitFont(&s_font_bold, s_font_bold_data, stbtt_GetFontOffsetForIndex(s_font_bold_data, 0))) {
+        /* bold font loaded */
+    } else {
+        if (s_font_bold_data) { free(s_font_bold_data); s_font_bold_data = NULL; }
+        s_font_bold = s_font_reg;
+    }
+
+    s_fonts_ready = 1;
+    return 1;
+}
+
+static int font_text_width(const stbtt_fontinfo *font, float scale, const char *str, const int *tabs, int num_tabs, int px) {
+    if (!str) return 0;
+    float x = 0.0f;
+    for (int i = 0; str[i]; i++) {
+        if (str[i] == '\t' && tabs && num_tabs > 0) {
+            int cur_x = (int)ceilf(x);
+            int next_x = -1;
+            for (int t = 0; t < num_tabs; t++) {
+                if (tabs[t] > cur_x) {
+                    next_x = tabs[t];
+                    break;
+                }
+            }
+            if (next_x >= 0) x = (float)next_x;
+            else x += (float)(px * 7);
+            continue;
+        }
+        int cp = (unsigned char)str[i];
+        int adv = 0, lsb = 0;
+        stbtt_GetCodepointHMetrics(font, cp, &adv, &lsb);
+        x += (float)adv * scale;
+        if (str[i + 1] && str[i + 1] != '\t') {
+            int next_cp = (unsigned char)str[i + 1];
+            int kern = stbtt_GetCodepointKernAdvance(font, cp, next_cp);
+            x += (float)kern * scale;
+        }
+    }
+    return (int)ceilf(x);
+}
+
+static void font_text_draw(uint32_t *dst, int buf_w, int buf_h,
+                           const stbtt_fontinfo *font, float scale,
+                           int start_x, int top_y, const char *str,
+                           uint32_t text_color, const int *tabs, int num_tabs, int px) {
+    if (!dst || !str || !font || buf_w <= 0 || buf_h <= 0) return;
+    int ascent = 0, descent = 0, line_gap = 0;
+    stbtt_GetFontVMetrics(font, &ascent, &descent, &line_gap);
+    int baseline_y = top_y + (int)roundf((float)ascent * scale);
+
+    uint32_t fg_b = text_color & 0xFFu;
+    uint32_t fg_g = (text_color >> 8) & 0xFFu;
+    uint32_t fg_r = (text_color >> 16) & 0xFFu;
+
+    float cur_x = (float)start_x;
+    int tab_origin = start_x;
+
+    for (int i = 0; str[i]; i++) {
+        if (str[i] == '\t' && tabs && num_tabs > 0) {
+            int rel_x = (int)ceilf(cur_x) - tab_origin;
+            int next_rel = -1;
+            for (int t = 0; t < num_tabs; t++) {
+                if (tabs[t] > rel_x) {
+                    next_rel = tabs[t];
+                    break;
+                }
+            }
+            if (next_rel >= 0) cur_x = (float)(tab_origin + next_rel);
+            else cur_x += (float)(px * 7);
+            continue;
+        }
+
+        int cp = (unsigned char)str[i];
+        float x_shift = cur_x - (float)floorf(cur_x);
+        int bw = 0, bh = 0, xoff = 0, yoff = 0;
+        unsigned char *bmp = stbtt_GetCodepointBitmapSubpixel(font, scale, scale, x_shift, 0.0f, cp, &bw, &bh, &xoff, &yoff);
+        if (bmp) {
+            int gx = (int)floorf(cur_x) + xoff;
+            int gy = baseline_y + yoff;
+            for (int r = 0; r < bh; r++) {
+                int py = gy + r;
+                if (py < 0 || py >= buf_h) continue;
+                for (int c = 0; c < bw; c++) {
+                    int p_x = gx + c;
+                    if (p_x < 0 || p_x >= buf_w) continue;
+                    unsigned char a = bmp[r * bw + c];
+                    if (!a) continue;
+
+                    uint32_t bg = dst[py * buf_w + p_x];
+                    uint32_t bg_b = bg & 0xFFu;
+                    uint32_t bg_g = (bg >> 8) & 0xFFu;
+                    uint32_t bg_r = (bg >> 16) & 0xFFu;
+                    uint32_t inv_a = 255u - a;
+
+                    uint32_t out_b = (bg_b * inv_a + fg_b * a + 127u) / 255u;
+                    uint32_t out_g = (bg_g * inv_a + fg_g * a + 127u) / 255u;
+                    uint32_t out_r = (bg_r * inv_a + fg_r * a + 127u) / 255u;
+
+                    dst[py * buf_w + p_x] = 0xFF000000u | (out_r << 16) | (out_g << 8) | out_b;
+                }
+            }
+            stbtt_FreeBitmap(bmp, NULL);
+        }
+
+        int adv = 0, lsb = 0;
+        stbtt_GetCodepointHMetrics(font, cp, &adv, &lsb);
+        cur_x += (float)adv * scale;
+        if (str[i + 1] && str[i + 1] != '\t') {
+            int next_cp = (unsigned char)str[i + 1];
+            int kern = stbtt_GetCodepointKernAdvance(font, cp, next_cp);
+            cur_x += (float)kern * scale;
+        }
+    }
+}
+#endif
+
 /* Render a label's bitmap for a font of `px` pixels. Returns 0 if unavailable. */
 static int label_render(Label *L, int px, int accent) {
 #ifdef _WIN32
@@ -529,9 +699,42 @@ static int label_render(Label *L, int px, int accent) {
     SDL_strlcpy(L->drawn, L->msg, sizeof(L->drawn));
     return 1;
 #else
-    /* TODO android: text via stb_truetype */
-    (void)L; (void)px; (void)accent;
-    return 0;
+    if (!strcmp(L->drawn, L->msg) && L->px == px && L->w) return 1;
+    if (!init_fonts()) return 0;
+    if (!L->buf) {
+        VkBufferCreateInfo bci = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+        bci.size = (VkDeviceSize)TOAST_MAX_W * TOAST_MAX_H * 4;
+        bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+        if (vkCreateBuffer(s_dev, &bci, NULL, &L->buf) != VK_SUCCESS) return 0;
+        VkMemoryRequirements mr; vkGetBufferMemoryRequirements(s_dev, L->buf, &mr);
+        VkMemoryAllocateInfo mai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+        mai.allocationSize = mr.size;
+        mai.memoryTypeIndex = find_mem_type(mr.memoryTypeBits,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        if (vkAllocateMemory(s_dev, &mai, NULL, &L->mem) != VK_SUCCESS) return 0;
+        vkBindBufferMemory(s_dev, L->buf, L->mem, 0);
+        vkMapMemory(s_dev, L->mem, 0, VK_WHOLE_SIZE, 0, &L->map);
+    }
+    if (!L->map) return 0;
+    float scale = stbtt_ScaleForPixelHeight(&s_font_reg, (float)px);
+    int pad = px * 2 / 3, bar = accent ? (px / 5 > 2 ? px / 5 : 2) : 0;
+    int text_w = font_text_width(&s_font_reg, scale, L->msg, NULL, 0, px);
+    int w = text_w + pad * 2 + bar, h = px + pad;
+    if (w > TOAST_MAX_W) w = TOAST_MAX_W;
+    if (h > TOAST_MAX_H) h = TOAST_MAX_H;
+
+    uint32_t *dst = (uint32_t *)L->map;
+    for (int i = 0; i < w * h; i++) dst[i] = 0xFF141414u;
+    for (int y = 0; y < h; y++) {
+        for (int x = 0; x < bar; x++) {
+            dst[y * w + x] = 0xFFE08A2Eu;
+        }
+    }
+    font_text_draw(dst, w, h, &s_font_reg, scale, bar + pad, pad / 2, L->msg, 0xFFF0F0F0u, NULL, 0, px);
+
+    L->w = w; L->h = h; L->px = px;
+    SDL_strlcpy(L->drawn, L->msg, sizeof(L->drawn));
+    return 1;
 #endif
 }
 
@@ -681,9 +884,68 @@ static int menu_render(int px) {
     s_menu_w = w; s_menu_h = h; s_menu_px = px; s_menu_dirty = 0;
     return 1;
 #else
-    /* TODO android: text via stb_truetype */
-    (void)px;
-    return 0;
+    if (!s_menu_dirty && s_menu_px == px && s_menu_w) return 1;
+    if (!init_fonts()) return 0;
+    if (!s_menu_buf) {
+        VkBufferCreateInfo bci = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+        bci.size = (VkDeviceSize)MENU_MAX_W * MENU_MAX_H * 4;
+        bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+        if (vkCreateBuffer(s_dev, &bci, NULL, &s_menu_buf) != VK_SUCCESS) return 0;
+        VkMemoryRequirements mr; vkGetBufferMemoryRequirements(s_dev, s_menu_buf, &mr);
+        VkMemoryAllocateInfo mai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+        mai.allocationSize = mr.size;
+        mai.memoryTypeIndex = find_mem_type(mr.memoryTypeBits,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        if (vkAllocateMemory(s_dev, &mai, NULL, &s_menu_mem) != VK_SUCCESS) return 0;
+        vkBindBufferMemory(s_dev, s_menu_buf, s_menu_mem, 0);
+        vkMapMemory(s_dev, s_menu_mem, 0, VK_WHOLE_SIZE, 0, &s_menu_map);
+    }
+    if (!s_menu_map) return 0;
+    const int pad = px, line_h = px * 8 / 5, bar = px / 4 > 3 ? px / 4 : 3;
+    const int tabs[3] = { px * 11, px * 18, px * 25 };
+    int w = 0;
+    for (int i = 0; i < s_menu_n; i++) {
+        const stbtt_fontinfo *font = (i == 0) ? &s_font_bold : &s_font_reg;
+        int font_px = (i == 0) ? (px * 6 / 5) : px;
+        float scale = stbtt_ScaleForPixelHeight(font, (float)font_px);
+        int line_w = font_text_width(font, scale, s_menu_lines[i], tabs, 3, px);
+        if (line_w > w) w = line_w;
+    }
+    w += pad * 3 + bar;
+    int h = pad * 2 + line_h * s_menu_n + line_h / 2;
+    if (w > MENU_MAX_W) w = MENU_MAX_W;
+    if (h > MENU_MAX_H) h = MENU_MAX_H;
+
+    uint32_t *dst = (uint32_t *)s_menu_map;
+    for (int i = 0; i < w * h; i++) dst[i] = 0xFF161616u;
+    for (int y = 0; y < h; y++) {
+        for (int x = 0; x < bar; x++) {
+            dst[y * w + x] = 0xFFE08A2Eu;
+        }
+    }
+    for (int i = 0; i < s_menu_n; i++) {
+        int y = pad + i * line_h + (i > 0 ? line_h / 2 : 0);
+        if (i == s_menu_sel && i > 0) {
+            int y_start = y - px / 5;
+            int y_end = y + line_h - px / 5;
+            for (int yy = y_start; yy < y_end && yy < h; yy++) {
+                if (yy >= 0) {
+                    for (int x = bar; x < w; x++) {
+                        dst[yy * w + x] = 0xFF402A18u;
+                    }
+                }
+            }
+        }
+        const stbtt_fontinfo *font = (i == 0) ? &s_font_bold : &s_font_reg;
+        int font_px = (i == 0) ? (px * 6 / 5) : px;
+        float scale = stbtt_ScaleForPixelHeight(font, (float)font_px);
+        uint32_t color = (i == 0) ? (0xFF000000u | (240u << 16) | (150u << 8) | 60u)
+                                  : (i == s_menu_sel) ? 0xFFFFFFFFu
+                                                      : 0xFFBEBEBEu;
+        font_text_draw(dst, w, h, font, scale, bar + pad, y, s_menu_lines[i], color, tabs, 3, px);
+    }
+    s_menu_w = w; s_menu_h = h; s_menu_px = px; s_menu_dirty = 0;
+    return 1;
 #endif
 }
 
@@ -817,12 +1079,27 @@ uint32_t *sdl3vk_png_load(const char *path, int *w, int *h) {
 }
 #else
 int sdl3vk_png_save(const char *path, const uint32_t *rgba, int w, int h) {
-    (void)path; (void)rgba; (void)w; (void)h;
-    return 0;
+    if (!path || !rgba || w <= 0 || h <= 0) return 0;
+    return stbi_write_png(path, w, h, 4, rgba, (ptrdiff_t)w * 4) != 0;
 }
 uint32_t *sdl3vk_png_load(const char *path, int *w, int *h) {
-    (void)path; (void)w; (void)h;
-    return NULL;
+    if (!path) return NULL;
+    int iw = 0, ih = 0, comp = 0;
+    unsigned char *data = stbi_load(path, &iw, &ih, &comp, 4);
+    if (!data) return NULL;
+    if (iw <= 0 || ih <= 0 || iw > 4096 || ih > 4096) {
+        stbi_image_free(data);
+        return NULL;
+    }
+    size_t sz = (size_t)iw * (size_t)ih * 4;
+    uint32_t *out = (uint32_t *)malloc(sz);
+    if (out) {
+        memcpy(out, data, sz);
+        if (w) *w = iw;
+        if (h) *h = ih;
+    }
+    stbi_image_free(data);
+    return out;
 }
 #endif
 
@@ -894,6 +1171,39 @@ static void shot_save(void) {
     if (ok) snprintf(msg, sizeof(msg), "Screenshot saved (%dx%d)", s_shot_w, s_shot_h);
     else snprintf(msg, sizeof(msg), "Screenshot failed");
     fprintf(stderr, "screenshot: %s %ls\n", msg, name);
+    if (!named) sdl3vk_toast(msg, 2000);
+#else
+    char name[400];
+    const char *sd = getenv("SR_SHOTDIR");
+    const int named = (sd && s_shot_name[0]) || s_shot_path[0];
+    if (s_shot_path[0]) {
+        snprintf(name, sizeof(name), "%s", s_shot_path);
+        s_shot_path[0] = 0;
+    } else if (named) {
+        CreateDirectoryA(sd, NULL);
+        snprintf(name, sizeof(name), "%s/%s.png", sd, s_shot_name);
+        s_shot_name[0] = 0;
+    } else {
+        const char *dir = sd && *sd ? sd : "screenshots";   /* test runs keep the player's folder clean */
+        CreateDirectoryA(dir, NULL);
+        SYSTEMTIME st; GetLocalTime(&st);
+        snprintf(name, sizeof(name), "%s/3rd_Birthday_%04u-%02u-%02u_%02u-%02u-%02u-%03u.png", dir,
+                 st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+    }
+    name[399] = 0;
+    uint32_t *px = (uint32_t *)s_shot_map;
+    int ok = 0;
+    if (px && s_shot_w > 0 && s_shot_h > 0) {
+        for (int i = 0; i < s_shot_w * s_shot_h; i++) {
+            uint32_t c = px[i] | 0xFF000000u;
+            px[i] = (c & 0xFF00FF00u) | ((c & 0xFFu) << 16) | ((c >> 16) & 0xFFu);
+        }
+        ok = sdl3vk_png_save(name, px, s_shot_w, s_shot_h);
+    }
+    char msg[160];
+    if (ok) snprintf(msg, sizeof(msg), "Screenshot saved (%dx%d)", s_shot_w, s_shot_h);
+    else snprintf(msg, sizeof(msg), "Screenshot failed");
+    fprintf(stderr, "screenshot: %s %s\n", msg, name);
     if (!named) sdl3vk_toast(msg, 2000);
 #endif
 }
