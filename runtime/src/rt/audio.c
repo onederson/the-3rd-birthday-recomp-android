@@ -15,6 +15,7 @@
 #include <mmsystem.h>
 #else
 #include "win_compat.h"
+#include <SDL3/SDL.h>
 #endif
 #include <stdio.h>
 #include <stdint.h>
@@ -29,14 +30,29 @@ static int32_t  s_accL[RING_FRAMES], s_accR[RING_FRAMES];
 static uint64_t s_play = 0;               /* feeder (read) cursor, frames */
 static uint64_t s_chw[8];                 /* per-channel write cursors, frames */
 static CRITICAL_SECTION s_lock;
+static int s_inited = 0, s_ok = 0;
+
+static int16_t clamp16(int32_t v) { return v < -32768 ? -32768 : v > 32767 ? 32767 : (int16_t)v; }
+
+/* Take the next BLOCK_FRAMES from the ring as s16 stereo and advance the playhead. */
+static void take_block(int16_t *out) {
+    EnterCriticalSection(&s_lock);
+    for (int i = 0; i < BLOCK_FRAMES; i++) {
+        uint32_t idx = (uint32_t)((s_play + (uint64_t)i) & RING_MASK);
+        out[i * 2 + 0] = clamp16(s_accL[idx]);
+        out[i * 2 + 1] = clamp16(s_accR[idx]);
+        s_accL[idx] = s_accR[idx] = 0;
+    }
+    s_play += BLOCK_FRAMES;
+    LeaveCriticalSection(&s_lock);
+}
+
+#ifdef _WIN32
 static HWAVEOUT s_wo = NULL;
 static WAVEHDR  s_hdr[NUM_BLOCKS];
 static int16_t  s_blk[NUM_BLOCKS][BLOCK_FRAMES * 2];
 static HANDLE   s_event = NULL, s_thread = NULL;
 static volatile int s_run = 0;
-static int s_inited = 0, s_ok = 0;
-
-static int16_t clamp16(int32_t v) { return v < -32768 ? -32768 : v > 32767 ? 32767 : (int16_t)v; }
 
 static DWORD WINAPI feeder(LPVOID arg) {
     (void)arg;
@@ -46,16 +62,7 @@ static DWORD WINAPI feeder(LPVOID arg) {
         while (s_run) {
             WAVEHDR *h = &s_hdr[next];
             if (!(h->dwFlags & WHDR_DONE)) break;          /* block still queued */
-            int16_t *out = s_blk[next];
-            EnterCriticalSection(&s_lock);
-            for (int i = 0; i < BLOCK_FRAMES; i++) {
-                uint32_t idx = (uint32_t)((s_play + (uint64_t)i) & RING_MASK);
-                out[i * 2 + 0] = clamp16(s_accL[idx]);
-                out[i * 2 + 1] = clamp16(s_accR[idx]);
-                s_accL[idx] = s_accR[idx] = 0;
-            }
-            s_play += BLOCK_FRAMES;
-            LeaveCriticalSection(&s_lock);
+            take_block(s_blk[next]);
             h->dwFlags &= ~WHDR_DONE;
             waveOutWrite(s_wo, h, sizeof(*h));
             next = (next + 1) % NUM_BLOCKS;
@@ -93,6 +100,42 @@ int sr_audio_init(void) {
     fprintf(stderr, "audio: waveOut 44100 Hz stereo open\n");
     return s_ok = 1;
 }
+#else
+/* SDL3 audio stream (AAudio/OpenSL ES on Android): the device asks for data and gets whole
+ * BLOCK_FRAMES blocks from the ring, which is what the feeder thread does with waveOut. SDL
+ * keeps the stream's own queue short, so the playhead still advances in real time and
+ * sr_audio_queued() paces the game's blocking output calls the same way. */
+static void SDLCALL sdl_pull(void *ud, SDL_AudioStream *st, int additional, int total) {
+    (void)ud; (void)total;
+    static int16_t blk[BLOCK_FRAMES * 2];
+    while (additional > 0) {
+        take_block(blk);
+        SDL_PutAudioStreamData(st, blk, (int)sizeof(blk));
+        additional -= (int)sizeof(blk);
+    }
+}
+
+int sr_audio_init(void) {
+    if (s_inited) return s_ok;
+    s_inited = 1;
+    if (getenv("SR_NOAUDIO")) return s_ok = 0;
+    InitializeCriticalSection(&s_lock);
+    SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, "1024");
+    if (!SDL_WasInit(SDL_INIT_AUDIO) && !SDL_InitSubSystem(SDL_INIT_AUDIO)) {
+        fprintf(stderr, "audio: SDL audio init failed: %s (silent run)\n", SDL_GetError());
+        return s_ok = 0;
+    }
+    const SDL_AudioSpec spec = { SDL_AUDIO_S16LE, 2, 44100 };
+    SDL_AudioStream *st = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, sdl_pull, NULL);
+    if (!st) {
+        fprintf(stderr, "audio: SDL_OpenAudioDeviceStream failed: %s (silent run)\n", SDL_GetError());
+        return s_ok = 0;
+    }
+    SDL_ResumeAudioStreamDevice(st);
+    fprintf(stderr, "audio: SDL %s 44100 Hz stereo open\n", SDL_GetCurrentAudioDriver());
+    return s_ok = 1;
+}
+#endif
 
 /* Mix nframes of interleaved stereo s16 into the channel's slice of the ring.
  * volL/volR are 0..0x8000 (PSP panned-output volumes). */
