@@ -9,12 +9,12 @@
     <uses-feature android:name="android.hardware.usb.host" android:required="false" />
     <uses-permission android:name="android.permission.VIBRATE" />
 
+    <!-- not marked as a game (isGame / appCategory="game"): Android 15 holds games to 60 Hz
+         ("game default frame rate"), which blocked the 90/120/144 Hz modes -->
     <application
         android:label="The 3rd Birthday"
         android:allowBackup="false"
         android:hardwareAccelerated="true"
-        android:isGame="true"
-        android:appCategory="game"
         android:extractNativeLibs="false"
         android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
         <!-- lets simpleperf / Android Studio profile the release build (no debugger) -->

@@ -58,6 +58,8 @@ static VkFence          s_pfence[PRESENT_FRAMES];   /* created signaled */
 static VkSemaphore      s_psem_acq[PRESENT_FRAMES];
 static int              s_pf = 0;
 static void present_drain(void);
+static SDL_Mutex *s_pmx, *s_qmx, *s_pqmx;   /* presenter thread: see sdl3vk_pq_push */
+static SDL_Condition *s_pqcv;
 
 static VkSwapchainKHR s_swap;
 static VkFormat       s_swap_fmt;
@@ -1357,7 +1359,7 @@ int sdl3vk_rescale(void) {
     s_scale = 0;
     const int sc = sdl3vk_render_scale();
     if (sc == old || !s_dev) return sc;
-    vkDeviceWaitIdle(s_dev);
+    { sdl3vk_qlock(); vkDeviceWaitIdle(s_dev); sdl3vk_qunlock(); }
     if (s_visimg) vkDestroyImage(s_dev, s_visimg, NULL);
     if (s_visimg_mem) vkFreeMemory(s_dev, s_visimg_mem, NULL);
     s_visimg = VK_NULL_HANDLE; s_visimg_mem = VK_NULL_HANDLE;
@@ -1525,6 +1527,7 @@ int sdl3vk_init(const char *title) {
     dci.ppEnabledExtensionNames = dev_ext;
     VK_TRY(vkCreateDevice(s_pdev, &dci, NULL, &s_dev));
     vkGetDeviceQueue(s_dev, s_qfam, 0, &s_queue);
+    s_pmx = SDL_CreateMutex(); s_qmx = SDL_CreateMutex(); s_pqmx = SDL_CreateMutex(); s_pqcv = SDL_CreateCondition();
 
     VkCommandPoolCreateInfo cpi = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
     cpi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -1887,11 +1890,7 @@ static void barrier(VkCommandBuffer cmd, VkImage img,
 /* Common present: blit `src` (already TRANSFER_SRC_OPTIMAL; srcw x srch source region)
  * onto the swapchain with aspect-correct letterboxing. upload!=NULL additionally
  * records the staging->s_fbimg copy first (the CPU framebuffer path). */
-static int present_common(VkImage src, int srcw, int srch, int do_upload) {
-    int quit = 0;
-    poll_input(&quit);
-    if (quit) return 0;
-
+static int present_locked(VkImage src, int srcw, int srch, int do_upload) {
     for (int attempt = 0; attempt < 2; attempt++) {
         /* this slot's previous present (two frames back) must be done before its command
          * buffer and acquire semaphore are reused */
@@ -1901,7 +1900,7 @@ static int present_common(VkImage src, int srcw, int srch, int do_upload) {
         VkResult ar = vkAcquireNextImageKHR(s_dev, s_swap, UINT64_MAX, s_sem_acq,
                                             VK_NULL_HANDLE, &idx);
         if (SWAP_STALE(ar)) {
-            vkDeviceWaitIdle(s_dev);
+            { sdl3vk_qlock(); vkDeviceWaitIdle(s_dev); sdl3vk_qunlock(); }
             if (!create_swapchain()) return 1;   /* minimized: drop the frame, stay alive */
             continue;
         }
@@ -2007,6 +2006,7 @@ static int present_common(VkImage src, int srcw, int srch, int do_upload) {
         si.signalSemaphoreCount = 1;
         si.pSignalSemaphores = &s_sem_done[idx];
         vkResetFences(s_dev, 1, &s_fence);
+        sdl3vk_qlock();
         vkQueueSubmit(s_queue, 1, &si, s_fence);
         s_pf = (s_pf + 1) % PRESENT_FRAMES;
 
@@ -2017,6 +2017,7 @@ static int present_common(VkImage src, int srcw, int srch, int do_upload) {
         pi.pSwapchains = &s_swap;
         pi.pImageIndices = &idx;
         VkResult pr = vkQueuePresentKHR(s_queue, &pi);
+        sdl3vk_qunlock();
 
         if (s_shot_pending) {              /* the copy into s_shot_buf must have run */
             vkWaitForFences(s_dev, 1, &s_fence, VK_TRUE, UINT64_MAX);
@@ -2042,7 +2043,7 @@ static int present_common(VkImage src, int srcw, int srch, int do_upload) {
         }
 
         if (SWAP_STALE(pr)) {
-            vkDeviceWaitIdle(s_dev);
+            { sdl3vk_qlock(); vkDeviceWaitIdle(s_dev); sdl3vk_qunlock(); }
             create_swapchain();
         }
         break;
@@ -2050,8 +2051,146 @@ static int present_common(VkImage src, int srcw, int srch, int do_upload) {
     return 1;
 }
 
+/* ---- presenter thread (high refresh rate) --------------------------------------------------
+ * The game thread renders a game frame's in-between images all at once and queues them here with
+ * the time each should reach the screen; this thread shows them at those times, so the display
+ * can run at 90/120/144 Hz while the game keeps its own 30/60 fps clock. s_pmx keeps the present
+ * state (command buffers, swapchain, labels) to one thread at a time, s_qmx the VkQueue (the GE
+ * backend submits from the game thread). Lock order: s_pmx, then s_qmx. */
+static SDL_Thread *s_pqthr;
+static SDL_ThreadID s_pqtid;
+typedef struct { VkImage img; int w, h, set; Uint64 when; } PqEnt;
+#define PQ_MAX 32
+static PqEnt s_pq[PQ_MAX];
+static int   s_pq_n = 0, s_pq_quit = 0;
+static unsigned s_pq_shown = 0, s_pq_dropped = 0;
+
+unsigned long long sdl3vk_now_ns(void) { return (unsigned long long)SDL_GetTicksNS(); }
+void sdl3vk_qlock(void)   { if (s_qmx) SDL_LockMutex(s_qmx); }
+void sdl3vk_qunlock(void) { if (s_qmx) SDL_UnlockMutex(s_qmx); }
+
+static int present_common(VkImage src, int srcw, int srch, int do_upload) {
+    if (!s_pqthr || SDL_GetCurrentThreadID() != s_pqtid) {   /* SDL events: the game thread only */
+        int quit = 0;
+        poll_input(&quit);
+        if (quit) return 0;
+    }
+    if (s_pmx) SDL_LockMutex(s_pmx);
+    const int r = present_locked(src, srcw, srch, do_upload);
+    if (s_pmx) SDL_UnlockMutex(s_pmx);
+    return r;
+}
+
+static void pq_pop(void) {
+    memmove(&s_pq[0], &s_pq[1], (size_t)(s_pq_n - 1) * sizeof(PqEnt));
+    s_pq_n--;
+}
+
+static int SDLCALL pq_thread(void *u) {
+    (void)u;
+    SDL_SetCurrentThreadPriority(SDL_THREAD_PRIORITY_HIGH);
+    SDL_LockMutex(s_pqmx);
+    for (;;) {
+        while (!s_pq_n && !s_pq_quit) SDL_WaitCondition(s_pqcv, s_pqmx);
+        if (s_pq_quit) break;
+        Uint64 now = SDL_GetTicksNS();
+        if (s_pq[0].when > now + 300000) {         /* not due yet: sleep (new entries come later) */
+            const Uint64 dt = s_pq[0].when - now;
+            SDL_UnlockMutex(s_pqmx);
+            SDL_DelayPrecise(dt);
+            SDL_LockMutex(s_pqmx);
+            continue;
+        }
+        /* late: of the entries already due, only the newest is worth showing */
+        while (s_pq_n > 1 && s_pq[1].when <= now) { pq_pop(); s_pq_dropped++; }
+        const PqEnt e = s_pq[0];
+        SDL_UnlockMutex(s_pqmx);
+        present_common(e.img, e.w, e.h, 0);
+        SDL_LockMutex(s_pqmx);
+        pq_pop(); s_pq_shown++;
+        SDL_BroadcastCondition(s_pqcv);
+    }
+    SDL_UnlockMutex(s_pqmx);
+    return 0;
+}
+
+/* Queue an image (TRANSFER_SRC, w x h visible area) to be shown at `when_ns` (SDL_GetTicksNS). */
+void sdl3vk_pq_push(void *img, int w, int h, int set, unsigned long long when_ns) {
+    if (!s_pqmx) return;
+    if (!s_pqthr) {
+        s_pqthr = SDL_CreateThread(pq_thread, "present", NULL);
+        if (!s_pqthr) { present_common((VkImage)img, w, h, 0); return; }
+        s_pqtid = SDL_GetThreadID(s_pqthr);
+    }
+    SDL_LockMutex(s_pqmx);
+    while (s_pq_n >= PQ_MAX) SDL_WaitCondition(s_pqcv, s_pqmx);
+    const Uint64 now = SDL_GetTicksNS();
+    if (when_ns > (unsigned long long)now + 200000000ull) when_ns = (unsigned long long)now + 200000000ull;   /* never stall the screen */
+    if (s_pq_n && when_ns < s_pq[s_pq_n - 1].when) when_ns = s_pq[s_pq_n - 1].when;
+    PqEnt e = { (VkImage)img, w, h, set, when_ns };
+    s_pq[s_pq_n++] = e;
+    SDL_BroadcastCondition(s_pqcv);
+    SDL_UnlockMutex(s_pqmx);
+}
+
+/* Wait until nothing from output set `set` is waiting to be shown (-1: until the queue is empty,
+ * before the game thread presents on its own or changes what the queue points at). */
+void sdl3vk_pq_wait(int set) {
+    if (!s_pqmx || !s_pqthr) return;
+    SDL_LockMutex(s_pqmx);
+    for (;;) {
+        int busy = 0;
+        for (int i = 0; i < s_pq_n; i++) if (set < 0 || s_pq[i].set == set) busy = 1;
+        if (!busy) break;
+        SDL_WaitCondition(s_pqcv, s_pqmx);
+    }
+    SDL_UnlockMutex(s_pqmx);
+}
+
+void sdl3vk_pq_stats(unsigned *shown, unsigned *dropped) {
+    if (s_pqmx) SDL_LockMutex(s_pqmx);
+    *shown = s_pq_shown; *dropped = s_pq_dropped; s_pq_shown = s_pq_dropped = 0;
+    if (s_pqmx) SDL_UnlockMutex(s_pqmx);
+}
+
+/* Game thread, while the presenter shows the frames: SDL events (input, window). 0 = quit. */
+int sdl3vk_pump(void) {
+    int quit = 0;
+    poll_input(&quit);
+    return !quit;
+}
+
+/* ---- display refresh rate ----
+ * graphics.cfg refresh_rate: 0 = the display's highest, else Hz (60 = classic). On Android the
+ * activity switches the display mode and reports the rate it got (sdl3vk_set_display_hz). */
+static float s_disp_hz = 0.0f;
+void sdl3vk_set_display_hz(float hz) { s_disp_hz = hz; }
+float sdl3vk_display_hz(void) {
+    if (s_disp_hz > 1.0f) return s_disp_hz;
+    if (s_win) {
+        const SDL_DisplayMode *m = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(s_win));
+        if (m && m->refresh_rate > 1.0f) return m->refresh_rate;
+    }
+    return 60.0f;
+}
+static int s_refresh = -1000;
+int sdl3vk_refresh_cfg(void) {
+    if (s_refresh == -1000) { const char *e = getenv("SR_REFRESH"); s_refresh = e ? atoi(e) : sdl3vk_cfg_get("refresh_rate", 60); }
+    return s_refresh;
+}
+void sdl3vk_set_refresh_cfg(int hz) { s_refresh = hz; sdl3vk_cfg_set("refresh_rate", hz); }
+/* the rate frames should reach the screen at (Hz) */
+float sdl3vk_target_hz(void) {
+    const int c = sdl3vk_refresh_cfg();
+    const float d = sdl3vk_display_hz();
+    if (c <= 0) return d;
+    return (float)c < d + 1.0f ? (float)c : d;
+}
+
 static void present_drain(void) {
+    if (s_pmx) SDL_LockMutex(s_pmx);
     if (s_pfence[0]) vkWaitForFences(s_dev, PRESENT_FRAMES, s_pfence, VK_TRUE, UINT64_MAX);
+    if (s_pmx) SDL_UnlockMutex(s_pmx);
 }
 
 int sdl3vk_present_rgba(const uint32_t *px) {
@@ -2067,6 +2206,10 @@ int sdl3vk_present_image(void *vk_image) {
 }
 
 void sdl3vk_shutdown(void) {
+    if (s_pqthr) {
+        SDL_LockMutex(s_pqmx); s_pq_quit = 1; SDL_BroadcastCondition(s_pqcv); SDL_UnlockMutex(s_pqmx);
+        SDL_WaitThread(s_pqthr, NULL); s_pqthr = NULL;
+    }
     if (s_dev) vkDeviceWaitIdle(s_dev);
     destroy_swapchain();
     if (s_fbimg)       vkDestroyImage(s_dev, s_fbimg, NULL);

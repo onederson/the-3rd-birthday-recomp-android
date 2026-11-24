@@ -49,7 +49,7 @@ int sa_poll(char *key, int cap, float *val) {
  * whose class loader sees the app's classes. (From the game thread FindClass only sees the system
  * classes, and SDL_GetAndroidActivity returns NULL there.) */
 static jclass s_act_cls;
-static jmethodID s_show;
+static jmethodID s_show, s_refresh;
 
 JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
     (void)reserved;
@@ -59,6 +59,7 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
     if (c) {
         s_act_cls = (jclass)(*env)->NewGlobalRef(env, c);
         s_show = (*env)->GetStaticMethodID(env, c, "showSettingsStatic", "(Ljava/lang/String;)V");
+        s_refresh = (*env)->GetStaticMethodID(env, c, "setRefreshStatic", "(I)V");
         (*env)->DeleteLocalRef(env, c);
     }
     if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
@@ -104,4 +105,34 @@ int sa_show(const char *json) {
     if (r != 0) return 0;
     pthread_join(t, NULL);
     return s_show_ok;
+}
+
+/* ---- display refresh rate ---------------------------------------------------------------- */
+extern void sdl3vk_set_display_hz(float hz);
+JNIEXPORT void JNICALL Java_org_t3brecomp_port_GameActivity_nativeDisplayHz(JNIEnv *env, jclass cls, jfloat hz) {
+    (void)env; (void)cls;
+    static float last = 0.0f;
+    if (hz != last) { fprintf(stderr, "display: %.1f Hz\n", hz); last = hz; }
+    sdl3vk_set_display_hz(hz);
+}
+
+static int s_refresh_hz;
+static void *refresh_thread(void *arg) {
+    (void)arg;
+    JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
+    if (!env || !s_act_cls || !s_refresh) return NULL;
+    (*env)->CallStaticVoidMethod(env, s_act_cls, s_refresh, (jint)s_refresh_hz);
+    if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionDescribe(env); (*env)->ExceptionClear(env); }
+    return NULL;
+}
+
+/* Ask the activity for a display mode of `hz` (0: the highest). Returns at once (UI thread). */
+void sa_set_refresh(int hz) {
+    s_refresh_hz = hz;
+    pthread_t t;
+    pthread_attr_t at;
+    pthread_attr_init(&at);
+    pthread_attr_setstacksize(&at, 1 << 20);
+    if (pthread_create(&t, &at, refresh_thread, NULL) == 0) pthread_join(t, NULL);
+    pthread_attr_destroy(&at);
 }

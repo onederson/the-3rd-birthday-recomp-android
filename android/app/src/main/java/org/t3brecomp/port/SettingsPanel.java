@@ -51,6 +51,7 @@ public class SettingsPanel extends FrameLayout {
         void setTouchMode(int m);
         void setTouchOpacity(float a);
         void setTouchSize(float s);
+        int[] refreshRates();             // the display's rates (Hz, rounded, ascending)
     }
 
     // palette: dark panel, the game's HUD orange as the accent
@@ -233,10 +234,26 @@ public class SettingsPanel extends FrameLayout {
         choice("wide", L("Proporção", "Aspect ratio"),
                () -> L("Preencher mostra mais cena nas laterais.", "Fill shows more of the scene at the sides."),
                new String[]{ L("Original", "Original"), L("Preencher a tela", "Fill the screen") }, null);
-        choice("fps60", L("Taxa de quadros", "Frame rate"),
-               () -> L("60 cria quadros intermediários; volta a 30 sozinho se o aparelho não acompanhar.",
-                       "60 adds in-between frames; drops back to 30 on its own if the device can't keep up."),
-               new String[]{ L("30 (original)", "30 (original)"), L("60 (suave)", "60 (smooth)") }, null);
+        {
+            // 30 = the game's own frames; 60 and up add in-between frames, up to the display's rate
+            java.util.ArrayList<Integer> r = new java.util.ArrayList<>();
+            r.add(30); r.add(60);
+            for (int hz : mHost.refreshRates()) if (hz > 62 && !r.contains(hz)) r.add(hz);
+            int[] vals = new int[r.size()];
+            String[] labels = new String[r.size()];
+            for (int i = 0; i < vals.length; i++) { vals[i] = r.get(i); labels[i] = String.valueOf(vals[i]); }
+            labels[0] = L("30 (original)", "30 (original)");
+            choice("fps", L("Quadros por segundo", "Frame rate"),
+                   () -> {
+                       int f = mV.optInt("fps");
+                       if (f <= 30) return L("Os 30 quadros do próprio jogo.", "The game's own 30 frames.");
+                       if (f <= 60) return L("Cria quadros intermediários. Volta a 30 sozinho se o aparelho não acompanhar.",
+                                             "Adds in-between frames. Drops back to 30 on its own if the device can't keep up.");
+                       return L("A tela passa para " + f + " Hz e o jogo cria vários quadros intermediários por quadro. Bem mais pesado na GPU: combine com 1x ou 2x.",
+                                "The display switches to " + f + " Hz and the game makes several in-between frames per frame. Much heavier on the GPU: pair with 1x or 2x.");
+                   },
+                   labels, vals);
+        }
         section(L("Efeitos e texturas", "Effects and textures"));
         toggle("glow", L("Brilho (bloom)", "Glow (bloom)"), L("O efeito de luz original do jogo.", "The game's own light glow."));
         String[] filt = { L("Do jogo", "As the game sets"), L("Nítido", "Sharp"), L("Suave", "Smooth") };

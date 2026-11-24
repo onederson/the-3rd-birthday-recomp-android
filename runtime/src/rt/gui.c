@@ -313,6 +313,7 @@ static void convert_fb(uint32_t fbaddr, int fmt, uint32_t stride) {
 #ifdef SR_SDL3VK
 /* ---- frame interpolation presentation (see gui_present) ---------------------------------- */
 static int      s_fi_phase = 0;         /* 1: in-between frame due, 2: the held real frame due */
+static int      s_hfr = 0;              /* high refresh rate presenter in use (gui_present) */
 static void    *s_fi_img = NULL;
 static uint32_t s_fi_fb = 0, s_fi_stride = 0;
 static int      s_fi_fmt = 0;
@@ -334,6 +335,7 @@ void gui_vblank(void) {
     { extern void sr_mods_vblank(void); sr_mods_vblank(); }   /* data mods: memory patches */
     { extern void sr_cheats_vblank(void); sr_cheats_vblank(); }   /* Esc menu > Cheats */
 #ifdef SR_SDL3VK
+    if (s_sdl3 && s_hfr && !sdl3vk_pump()) { sdl3vk_shutdown(); _Exit(0); }   /* input: nobody else presents */
     if (!s_sdl3 || !s_fi_phase) return;
     { extern int sched_fast_forward(void); if (sched_fast_forward()) { s_fi_phase = 0; return; } }
     /* SR_FI_SHOT=n: save the real frame before the n-th in-between frame, that frame and the
@@ -472,8 +474,20 @@ static void cheats_run(uint32_t fbaddr, int fmt, uint32_t stride) {
     (void)sdl3vk_menu_events();
 }
 
+/* Ask the display for the frame rate in use (Android: a display mode of that rate; 60 when
+ * in-between frames are off, which also paces 30 fps evenly). */
+static void display_refresh_apply(void) {
+#ifdef __ANDROID__
+    extern void sa_set_refresh(int hz);
+    const int hz = gegpu_interp_enabled() ? sdl3vk_refresh_cfg() : 60;
+    fprintf(stderr, "display: asking for %d Hz (0 = highest)\n", hz);
+    sa_set_refresh(hz);
+#endif
+}
+
 /* Resolution setting: saved, and applied right away (targets are re-made at the new size). */
 static void apply_render_scale(int v) {
+    sdl3vk_pq_wait(-1);
     sdl3vk_set_render_scale_cfg(v);
     gegpu_set_scale(sdl3vk_rescale());
 }
@@ -629,6 +643,9 @@ static int settings_json(char *o, int cap) {
     const char *up = sr_update_available();
     J("{\"ver\":\"%s\",\"upd\":\"%s\",\"scale_now\":%d,\"boot_res\":%d,\"v\":{",
       sr_version(), up ? up : "", sdl3vk_render_scale(), boot_res);
+    {   int f = 30;
+        if (gegpu_interp_enabled()) { f = sdl3vk_refresh_cfg(); if (f <= 0) f = (int)(sdl3vk_display_hz() + 0.5f); if (f < 60) f = 60; }
+        J("\"fps\":%d,", f); }
     J("\"res\":%d,\"wide\":%d,\"fps60\":%d,\"glow\":%d,\"texfilt\":%d,\"uifilt\":%d,",
       sdl3vk_render_scale_cfg(), sdl3vk_cfg_get("widescreen", 0) != 0, gegpu_interp_enabled() != 0,
       sdl3vk_glow() != 0, sdl3vk_cfg_get("tex_filter", 0) % 3, sdl3vk_cfg_get("ui_filter", 0) % 3);
@@ -664,6 +681,11 @@ static void settings_apply(const char *k, float v, int *close) {
     else if (!strcmp(k, "res")) apply_render_scale(iv < 0 ? 0 : iv > 6 ? 6 : iv);
     else if (!strcmp(k, "wide")) sdl3vk_set_widescreen(iv != 0);
     else if (!strcmp(k, "fps60")) { gegpu_interp_set(iv != 0); sdl3vk_cfg_set("frame_interpolation", iv != 0); }
+    else if (!strcmp(k, "fps")) {           /* 30: the game's own; 60+: in-between frames at that rate */
+        gegpu_interp_set(iv > 30); sdl3vk_cfg_set("frame_interpolation", iv > 30);
+        if (iv > 30) sdl3vk_set_refresh_cfg(iv);
+        display_refresh_apply();
+    }
     else if (!strcmp(k, "glow")) sdl3vk_set_glow(iv != 0);
     else if (!strcmp(k, "texfilt") || !strcmp(k, "uifilt")) {
         const int ui = k[0] == 'u', f = ((iv % 3) + 3) % 3;
@@ -788,6 +810,35 @@ int gui_dialog(const char *title, const char *const *items, int n, const char *c
                int *sel, const char *help) { (void)title; (void)items; (void)n; (void)details; (void)sel; (void)help; return -1; }
 #endif
 
+#ifdef SR_SDL3VK
+/* A PC that can't keep up with 60 fps here (vblanks keep arriving late) would slow the whole
+ * game down, sound included: show the game's own 30 fps for a while, then try again (waiting
+ * longer each time it fails, up to a minute). Returns 1 while in-between frames are dropped. */
+static int fi_adapt_drop(void) {
+    static int drop = 0; static double retry_at = 0.0, hold = 4.0, calm_since = 0.0;
+    {
+        extern float sched_late_fraction(void);
+        LARGE_INTEGER c; QueryPerformanceCounter(&c);
+        const double now_s = (double)c.QuadPart / (double)s_freq.QuadPart;
+        static int adapt = -1;                     /* SR_INTERP_ADAPT=0: never drop (tests) */
+        if (adapt < 0) { const char *e = getenv("SR_INTERP_ADAPT"); adapt = !(e && e[0] == '0'); }
+        const float late = adapt ? sched_late_fraction() : 0.0f;
+        if (!drop && late > 0.3f) {
+            drop = 1; retry_at = now_s + hold;
+            fprintf(stderr, "interp: falling behind (%.0f%% of vblanks late), 30 fps for %.0f s\n", late * 100.0f, hold);
+            if (hold < 60.0) hold *= 2.0;
+        } else if (drop && now_s >= retry_at && late < 0.05f) {
+            drop = 0;
+            fprintf(stderr, "interp: trying in-between frames again\n");
+        }
+        if (drop || late >= 0.02f) calm_since = 0.0;   /* 60 fps holding a minute: forget old failures */
+        else if (calm_since == 0.0) calm_since = now_s;
+        else if (now_s - calm_since > 60.0) hold = 4.0;
+    }
+    return drop;
+}
+#endif
+
 void gui_present(uint32_t fbaddr, int fmt, uint32_t stride) {
     if (!s_on) return;
     if (stride == 0) stride = 512;
@@ -812,6 +863,7 @@ void gui_present(uint32_t fbaddr, int fmt, uint32_t stride) {
             static unsigned ffn = 0;
             s_fi_phase = 0;
             if ((ffn++ & 3) != 0) return;
+            sdl3vk_pq_wait(-1);
             shown = gegpu_present(fbaddr, fmt, stride);
             if (shown < 0) { convert_fb(fbaddr, fmt, stride); shown = sdl3vk_present_rgba(s_px); }
             if (shown == 0) { sdl3vk_shutdown(); _Exit(0); }
@@ -820,35 +872,61 @@ void gui_present(uint32_t fbaddr, int fmt, uint32_t stride) {
             sdl3vk_rstick(&s_rx, &s_ry);
             return;
         }
+        { static int once = 0; if (!once) { once = 1; display_refresh_apply(); } }
         { extern int g_ge_interp_on; g_ge_interp_on = gegpu_interp_enabled(); }
-        if (gegpu_interp_enabled()) {
+        s_hfr = gegpu_interp_enabled() && sdl3vk_target_hz() > 65.0f;
+        if (s_hfr) {
+            /* High refresh rate: this game frame's in-between frames and the frame itself are
+             * rendered now and handed to the presenter thread, spread evenly over the game frame
+             * starting at the next vblank (one game frame behind, as the 60 fps mode). */
+            extern uint64_t sched_vblank_count(void);
+            extern uint64_t sched_us_to_vblank(void);
+            static uint64_t last_flip = 0;
+            static int set = 0;
+            const uint64_t vb = sched_vblank_count();
+            uint64_t nvb = vb - last_flip;
+            if (nvb < 1 || nvb > 4) nvb = 2;              /* first frame, after a pause */
+            last_flip = vb;
+            s_fi_phase = 0;
+            const double period_s = (double)nvb / 59.94;
+            int k = (int)(period_s * sdl3vk_target_hz() + 0.5);
+            if (fi_adapt_drop()) k = 1;
+            if (k < 1) k = 1;
+            if (k > GEGPU_HFR_MAX) k = GEGPU_HFR_MAX;
+            set ^= 1;
+            sdl3vk_pq_wait(set);                          /* the presenter is done with this set */
+            void *out[GEGPU_HFR_MAX];
+            const int n = gegpu_interp_frames(fbaddr, fmt, k, set, out);
+            { extern void ge_interp_frame(void); ge_interp_frame(); }   /* skinned-draw tables */
+            if (n > 0) {
+                const int sc = sdl3vk_render_scale();
+                const unsigned long long base = sdl3vk_now_ns() + sched_us_to_vblank() * 1000ull;
+                const double step = period_s * 1e9 / (double)k;
+                for (int i = 0; i < n; i++) {
+                    const int j = i < n - 1 ? i : k - 1;      /* the real frame keeps its slot */
+                    sdl3vk_pq_push(out[i], 480 * sc, 272 * sc, set, base + (unsigned long long)(j * step));
+                }
+            } else {                                      /* movie / CPU frame: shown directly */
+                sdl3vk_pq_wait(-1);
+                shown = gegpu_present(fbaddr, fmt, stride);
+                if (shown < 0) { convert_fb(fbaddr, fmt, stride); shown = sdl3vk_present_rgba(s_px); }
+            }
+            {   /* SR_HFRLOG=1: every 5 s, frames shown / dropped by the presenter */
+                static int on = -1; static unsigned frames = 0;
+                if (on < 0) on = getenv("SR_HFRLOG") ? 1 : 0;
+                if (on && ++frames >= 150) {
+                    unsigned sh, dr; sdl3vk_pq_stats(&sh, &dr);
+                    fprintf(stderr, "HFR: target %.0f Hz, k %d, last n %d, presented %u, dropped late %u (in %u game frames)\n",
+                            sdl3vk_target_hz(), k, n, sh, dr, frames);
+                    frames = 0;
+                }
+            }
+        } else if (gegpu_interp_enabled()) {
             extern uint64_t sched_vblank_count(void);
             static uint64_t last_flip = 0;
             const uint64_t vb = sched_vblank_count();
             if (s_fi_phase) fi_show_held();              /* still holding the previous frame */
-            /* A PC that can't keep up with 60 fps here (vblanks keep arriving late) would slow
-             * the whole game down, sound included: show the game's own 30 fps for a while, then
-             * try 60 again (waiting longer each time it fails, up to a minute). */
-            static int drop = 0; static double retry_at = 0.0, hold = 4.0, calm_since = 0.0;
-            {
-                extern float sched_late_fraction(void);
-                LARGE_INTEGER c; QueryPerformanceCounter(&c);
-                const double now_s = (double)c.QuadPart / (double)s_freq.QuadPart;
-                static int adapt = -1;                     /* SR_INTERP_ADAPT=0: never drop (tests) */
-                if (adapt < 0) { const char *e = getenv("SR_INTERP_ADAPT"); adapt = !(e && e[0] == '0'); }
-                const float late = adapt ? sched_late_fraction() : 0.0f;
-                if (!drop && late > 0.3f) {
-                    drop = 1; retry_at = now_s + hold;
-                    fprintf(stderr, "interp: falling behind (%.0f%% of vblanks late), 30 fps for %.0f s\n", late * 100.0f, hold);
-                    if (hold < 60.0) hold *= 2.0;
-                } else if (drop && now_s >= retry_at && late < 0.05f) {
-                    drop = 0;
-                    fprintf(stderr, "interp: trying 60 fps again\n");
-                }
-                if (drop || late >= 0.02f) calm_since = 0.0;   /* 60 fps holding a minute: forget old failures */
-                else if (calm_since == 0.0) calm_since = now_s;
-                else if (now_s - calm_since > 60.0) hold = 4.0;
-            }
+            const int drop = fi_adapt_drop();
             mid = gegpu_interp_frame(fbaddr, fmt, !drop && vb - last_flip == 2 ? 0.5f : -1.0f);
             { extern void ge_interp_frame(void); ge_interp_frame(); }   /* skinned-draw tables */
             last_flip = vb;
@@ -888,6 +966,7 @@ void gui_present(uint32_t fbaddr, int fmt, uint32_t stride) {
         }
         if (sdl3vk_menu_events() & SDL3VK_MENU_TOGGLE) {
             s_fi_phase = 0;
+            sdl3vk_pq_wait(-1);                         /* the menu presents on its own */
 #ifdef __ANDROID__
             if (!menu_run_android(fbaddr, fmt, stride))
 #endif

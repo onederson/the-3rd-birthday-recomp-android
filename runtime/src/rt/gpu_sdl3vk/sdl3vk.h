@@ -77,6 +77,20 @@ int  sdl3vk_cfg_get(const char *key, int def);
 void sdl3vk_cfg_set(const char *key, int v);
 int  sdl3vk_fullscreen(void);
 int  sdl3vk_rescale(void);                  /* re-read the render scale setting, resize; returns it */
+
+/* High refresh rate presenter (sdl3vk.c): a thread shows queued images at their times. */
+unsigned long long sdl3vk_now_ns(void);
+void  sdl3vk_qlock(void);                  /* around every use of the shared VkQueue */
+void  sdl3vk_qunlock(void);
+void  sdl3vk_pq_push(void *img, int w, int h, int set, unsigned long long when_ns);
+void  sdl3vk_pq_wait(int set);             /* -1: until the queue is empty */
+void  sdl3vk_pq_stats(unsigned *shown, unsigned *dropped);
+int   sdl3vk_pump(void);                   /* SDL events from the game thread; 0 = quit */
+void  sdl3vk_set_display_hz(float hz);
+float sdl3vk_display_hz(void);
+int   sdl3vk_refresh_cfg(void);            /* 0 = display max, else Hz */
+void  sdl3vk_set_refresh_cfg(int hz);
+float sdl3vk_target_hz(void);
 void sdl3vk_set_fullscreen(int on);
 /* F12: the next presented frame is saved as a PNG in screenshots/ (1 once saved). */
 void sdl3vk_request_screenshot(void);

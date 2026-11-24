@@ -92,7 +92,7 @@ def main():
     ap.add_argument("--no-launch", action="store_true")
     ap.add_argument("--shot", default="")
     ap.add_argument("--walk", action="store_true", help="walk around with the stick while measuring")
-    ap.add_argument("--env", nargs="*", default=[], help="extra env.cfg lines for this run")
+    ap.add_argument("--env", nargs="*", action="extend", default=[], help="extra env.cfg lines for this run")
     a = ap.parse_args()
     s = a.serial
     subprocess.run([ADB, "connect", s], capture_output=True)

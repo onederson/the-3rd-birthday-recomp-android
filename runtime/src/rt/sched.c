@@ -286,6 +286,8 @@ static uint64_t vblank_due_us(void) {
     if ((double)now.QuadPart >= s_vbl_next) return 0;
     return (uint64_t)((s_vbl_next - (double)now.QuadPart) * 1000000.0 / (double)s_qfreq.QuadPart);
 }
+/* Same, for the presenter (high refresh rate: in-between frames are timed off the vblank) */
+uint64_t sched_us_to_vblank(void) { return vblank_due_us(); }
 
 /* Run a guest interrupt handler (vblank, alarm) on the interrupt stack with the interrupted
  * thread's registers saved around it. Returns the handler's $v0. */

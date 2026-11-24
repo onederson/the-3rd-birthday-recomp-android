@@ -1,6 +1,9 @@
 package org.t3brecomp.port;
 
 import android.content.SharedPreferences;
+import android.hardware.display.DisplayManager;
+import android.view.Display;
+import android.view.WindowManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.view.InputDevice;
@@ -88,6 +91,104 @@ public class GameActivity extends SDLActivity implements SettingsPanel.Host {
         // keys go back to the game surface
         View surface = mLayout != null && mLayout.getChildCount() > 0 ? mLayout.getChildAt(0) : null;
         if (surface != null) surface.requestFocus();
+    }
+
+    // ---------------------------------------------------------------- display refresh rate
+
+    /** The rate the game asked for (graphics.cfg refresh_rate: 0 = highest; 60 when in-between
+     *  frames are off) picks a display mode of the same resolution; the rate actually in use is
+     *  reported back to the presenter (it spaces the frames for it). */
+    public static native void nativeDisplayHz(float hz);
+    private int mWantHz = -1;
+
+    public static void setRefreshStatic(int hz) {
+        GameActivity a = sInstance;
+        if (a != null) a.runOnUiThread(() -> a.applyRefresh(hz));
+    }
+
+    private Display display() {
+        return Build.VERSION.SDK_INT >= 30 ? getDisplay() : getWindowManager().getDefaultDisplay();
+    }
+
+    private void applyRefresh(int hz) {
+        mWantHz = hz;
+        Display d = display();
+        if (d == null) return;
+        Display.Mode cur = d.getMode(), best = null;
+        for (Display.Mode m : d.getSupportedModes()) {
+            if (m.getPhysicalWidth() != cur.getPhysicalWidth() || m.getPhysicalHeight() != cur.getPhysicalHeight()) continue;
+            float r = m.getRefreshRate();
+            if (best == null) { best = m; continue; }
+            float b = best.getRefreshRate();
+            if (hz <= 0) { if (r > b) best = m; }
+            else {
+                // the lowest rate that reaches hz, else the highest there is
+                boolean rOk = r >= hz - 1, bOk = b >= hz - 1;
+                if (rOk && (!bOk || r < b)) best = m;
+                else if (!rOk && !bOk && r > b) best = m;
+            }
+        }
+        if (best == null) return;
+        WindowManager.LayoutParams lp = getWindow().getAttributes();
+        lp.preferredDisplayModeId = best.getModeId();
+        getWindow().setAttributes(lp);
+        mWantRate = best.getRefreshRate();
+        voteSurfaceRate();
+        reportHz();
+    }
+
+    private float mWantRate = 0.0f;
+
+    /** Android 15 holds apps marked as games to 60 Hz ("game default frame rate") unless their
+     *  surface asks for a rate of its own. */
+    private void voteSurfaceRate() {
+        if (Build.VERSION.SDK_INT < 31 || mWantRate <= 0.0f || mSurface == null) return;
+        try {
+            android.view.Surface sf = mSurface.getHolder().getSurface();
+            if (sf != null && sf.isValid())
+                sf.setFrameRate(mWantRate, android.view.Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+                                android.view.Surface.CHANGE_FRAME_RATE_ALWAYS);
+        } catch (RuntimeException e) { /* surface going away */ }
+    }
+
+    private void reportHz() {
+        Display d = display();
+        if (d == null) return;
+        try { nativeDisplayHz(d.getRefreshRate()); } catch (UnsatisfiedLinkError e) { /* not loaded yet */ }
+    }
+
+    @Override public int[] refreshRates() {
+        Display d = display();
+        if (d == null) return new int[]{ 60 };
+        Display.Mode cur = d.getMode();
+        java.util.TreeSet<Integer> set = new java.util.TreeSet<>();
+        for (Display.Mode m : d.getSupportedModes())
+            if (m.getPhysicalWidth() == cur.getPhysicalWidth() && m.getPhysicalHeight() == cur.getPhysicalHeight())
+                set.add(Math.round(m.getRefreshRate()));
+        int[] r = new int[set.size()]; int i = 0;
+        for (int v : set) r[i++] = v;
+        return r;
+    }
+
+    private final DisplayManager.DisplayListener mDisplayListener = new DisplayManager.DisplayListener() {
+        @Override public void onDisplayAdded(int id) {}
+        @Override public void onDisplayRemoved(int id) {}
+        @Override public void onDisplayChanged(int id) { reportHz(); }
+    };
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        DisplayManager dm = (DisplayManager) getSystemService(DISPLAY_SERVICE);
+        if (dm != null) dm.registerDisplayListener(mDisplayListener, null);
+        if (mWantHz >= 0) applyRefresh(mWantHz); else reportHz();
+    }
+
+    @Override
+    protected void onPause() {
+        DisplayManager dm = (DisplayManager) getSystemService(DISPLAY_SERVICE);
+        if (dm != null) dm.unregisterDisplayListener(mDisplayListener);
+        super.onPause();
     }
 
     @Override public int touchMode() { return mPrefs.getInt("touch_mode", 0); }

@@ -29,6 +29,12 @@ int   gegpu_present_interp(void *img);
 int   gegpu_interp_enabled(void);
 void  gegpu_interp_set(int on);            /* takes effect from the next frame */
 
+/* High refresh rate: up to GEGPU_HFR_MAX images per game frame, k-1 in-between frames then
+ * the frame itself, copied into output set `set` (0/1, alternate per frame). Returns how many
+ * (0: not GPU-resident, present it the old way). Images are TRANSFER_SRC, 480x272 x scale. */
+#define GEGPU_HFR_MAX 8
+int   gegpu_interp_frames(unsigned int fbaddr, int fmt, int k, int set, void **out);
+
 void gegpu_shutdown(void);
 int  gegpu_set_scale(int sc);              /* change the render scale now (between frames) */
 

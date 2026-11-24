@@ -112,8 +112,9 @@ typedef struct {
 /* per-draw frame interpolation reprojection (psp.vert, instance-rate vertex attributes 5-10) */
 typedef struct { float R[16]; float vs[4]; float vc[4]; } PushVS;
 static VkBuffer s_fivs_buf; static VkDeviceMemory s_fivs_m;
-static PushVS  *s_fivs_map;                /* instance buffer: 2 x (entry 0 = none, one per draw) */
-static int      s_fivs_slot = 0, s_fivs_ci[2] = { -1, -1 };
+#define FIVS_SLOTS 8                        /* replays in flight (high refresh rate: several a frame) */
+static PushVS  *s_fivs_map;                /* instance buffer: FIVS_SLOTS x (entry 0 = none, one per draw) */
+static int      s_fivs_slot = 0, s_fivs_ci[FIVS_SLOTS] = { -1, -1, -1, -1, -1, -1, -1, -1 };
 
 typedef struct {
     uint64_t key, hash;                    /* state key + content hash; 0,0 = empty */
@@ -411,7 +412,10 @@ static int cmd_submit(void) {
     VKC(vkEndCommandBuffer(s_cmd));
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
     si.commandBufferCount = 1; si.pCommandBuffers = &s_cmd;
-    VKC(vkQueueSubmit(s_queue, 1, &si, s_fences[s_ci]));
+    sdl3vk_qlock();                        /* the presenter thread shares the queue */
+    const VkResult qr = vkQueueSubmit(s_queue, 1, &si, s_fences[s_ci]);
+    sdl3vk_qunlock();
+    VKC(qr);
     s_inflight[s_ci] = 1;
     s_ci = (s_ci + 1) % CMD_RING;
     return 1;
@@ -420,7 +424,7 @@ static int cmd_submit(void) {
 /* Wait until the GPU has finished everything submitted so far. */
 static void gpu_idle(void) {
     const uint64_t t0 = now_us();
-    vkQueueWaitIdle(s_queue);
+    sdl3vk_qlock(); vkQueueWaitIdle(s_queue); sdl3vk_qunlock();
     s_t_wait += now_us() - t0; s_n_wait++;
 }
 
@@ -827,7 +831,7 @@ static DepthEnt *depth_acquire(uint32_t zba, uint32_t zstride) {
     DepthEnt *d = NULL;
     for (int i = 0; i < MAX_DEP; i++) if (!s_deps[i].used) { d = &s_deps[i]; break; }
     if (!d) {   /* evict slot 0 arbitrarily (depth contents are transient frame data) */
-        vkDeviceWaitIdle(s_dev);
+        { sdl3vk_qlock(); vkDeviceWaitIdle(s_dev); sdl3vk_qunlock(); }
         d = &s_deps[0];
         vkDestroyImageView(s_dev, d->view, NULL);
         vkDestroyImage(s_dev, d->img, NULL);
@@ -1146,7 +1150,7 @@ static uint64_t s_texlru = 1;
  * old full-clear rebuilt EVERY texture every frame once a scene exceeded the cap). */
 static void tex_evict_lru(void) {
     fi_invalidate();                       /* logged batches may reference freed sets */
-    vkDeviceWaitIdle(s_dev);
+    { sdl3vk_qlock(); vkDeviceWaitIdle(s_dev); sdl3vk_qunlock(); }
     int goal = s_tex_n - MAX_TEX / 4;
     while (s_tex_n > goal) {
         int v = 0;
@@ -1296,7 +1300,7 @@ static VkDescriptorSet tex_get(void) {
             free(rep);
             if (!ok) return s_white_set;
         } else if (rep || e->w != w || e->h != h) {   /* a replacement (or back from one): new image size */
-            vkDeviceWaitIdle(s_dev);
+            { sdl3vk_qlock(); vkDeviceWaitIdle(s_dev); sdl3vk_qunlock(); }
             fi_invalidate();
             tex_free(e);
             const int ok = tex_make(rep ? rep : s_texscratch, rep ? rw : w, rep ? rh : h, linear, clamp_u, clamp_v,
@@ -2347,9 +2351,9 @@ static int fi_replay(Target *disp, float t) {
      * (fi_seed): the replay starts from exactly what the real frame started from */
     for (int o = 0; o < s_fi_nops; o++)
         if (s_fi_ops[o].type == FI_OP_RENDER && !s_fi_seeded[s_fi_ops[o].tgt]) return -1;
-    /* the draws' reprojections go to one half of the instance buffer (entry 0 of each half stays
-     * zero); wait if the replay that last used this half may still be running */
-    const int slot = s_fivs_slot; s_fivs_slot ^= 1;
+    /* the draws' reprojections go to one slot of the instance buffer (entry 0 of each slot stays
+     * zero); wait if the replay that last used this slot may still be running */
+    const int slot = s_fivs_slot; s_fivs_slot = (slot + 1) % FIVS_SLOTS;
     if (s_fivs_ci[slot] >= 0 && s_inflight[s_fivs_ci[slot]])
         VKC(vkWaitForFences(s_dev, 1, &s_fences[s_fivs_ci[slot]], VK_TRUE, UINT64_MAX));
     memcpy(s_fivs_map + (size_t)slot * (FI_MAX_DRAWS + 1) + 1, s_fi_vs, (size_t)cur->nd * sizeof(PushVS));
@@ -2484,6 +2488,120 @@ int gegpu_present_interp(void *img) {
     return r;
 }
 
+/* ---- high refresh rate: several in-between frames per game frame ---------------------------
+ * Each replay draws over the shadows, so the second and later replays first put back what the
+ * shadows held before the first one (their seeds, kept in s_seedbk). Every result, and the real
+ * frame itself, is copied into an output image of its own (visible area only), which the
+ * presenter thread shows at its time. Outputs come in two sets: the presenter is still showing
+ * one while the next game frame fills the other. */
+typedef struct { VkImage img; VkDeviceMemory mem; VkImageLayout layout; int w, h; } PlainImg;
+static PlainImg s_seedbk[MAX_TGT];
+static PlainImg s_hfr[2][GEGPU_HFR_MAX];
+
+static void plain_free(PlainImg *p) {
+    if (p->img) vkDestroyImage(s_dev, p->img, NULL);
+    if (p->mem) vkFreeMemory(s_dev, p->mem, NULL);
+    memset(p, 0, sizeof(*p));
+}
+static int plain_get(PlainImg *p, int w, int h) {
+    if (p->img && p->w == w && p->h == h) return 1;
+    plain_free(p);
+    if (!make_image((uint32_t)w, (uint32_t)h, VK_FORMAT_R8G8B8A8_UNORM,
+                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, &p->img, &p->mem)) {
+        memset(p, 0, sizeof(*p));
+        return 0;
+    }
+    p->layout = VK_IMAGE_LAYOUT_UNDEFINED; p->w = w; p->h = h;
+    return 1;
+}
+/* record a w x h copy (top-left) from src to dst; both left in the given final layouts */
+static void img_copy(VkImage src, VkImageLayout *sl, VkImageLayout s_after,
+                     VkImage dst, VkImageLayout *dl, VkImageLayout d_after, int w, int h) {
+    to_layout(s_cmd, src, VK_IMAGE_ASPECT_COLOR_BIT, sl, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    to_layout(s_cmd, dst, VK_IMAGE_ASPECT_COLOR_BIT, dl, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    VkImageCopy ic = {0};
+    ic.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT; ic.srcSubresource.layerCount = 1;
+    ic.dstSubresource = ic.srcSubresource;
+    ic.extent.width = (uint32_t)w; ic.extent.height = (uint32_t)h; ic.extent.depth = 1;
+    vkCmdCopyImage(s_cmd, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
+    to_layout(s_cmd, dst, VK_IMAGE_ASPECT_COLOR_BIT, dl, d_after);
+    to_layout(s_cmd, src, VK_IMAGE_ASPECT_COLOR_BIT, sl, s_after);
+}
+/* seeds <-> backups for every shadow seeded this frame (dir 0: save, 1: restore) */
+static int fi_seeds(int dir) {
+    if (!cmd_begin()) return 0;
+    for (int i = 0; i < MAX_TGT; i++) {
+        if (!s_fi_seeded[i] || !s_shadow[i].img) continue;
+        Shadow *sh = &s_shadow[i];
+        PlainImg *b = &s_seedbk[i];
+        if (dir == 0) {
+            if (!plain_get(b, SW, SH)) { cmd_submit(); return 0; }
+            img_copy(sh->img, &sh->layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                     b->img, &b->layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, SW, SH);
+        } else {
+            img_copy(b->img, &b->layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                     sh->img, &sh->layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, SW, SH);
+        }
+    }
+    cmd_submit();
+    return 1;
+}
+static void *hfr_out(int set, int n, VkImage src, VkImageLayout *sl, VkImageLayout s_after) {
+    PlainImg *o = &s_hfr[set & 1][n];
+    const int w = DRAW_W * s_sc, h = FB_H * s_sc;
+    if (!plain_get(o, w, h) || !cmd_begin()) return NULL;
+    img_copy(src, sl, s_after, o->img, &o->layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, w, h);
+    cmd_submit();
+    return (void *)o->img;
+}
+
+/* Frame boundary with the high refresh rate presenter: out[0..n-2] are the frame at t = 1/k ..
+ * (k-1)/k between the previous game frame and this one, out[n-1] is this frame. n < k when
+ * the frame can't be interpolated (camera cut, nothing recorded). Returns 0 when this frame is
+ * not GPU-resident (a movie written by the CPU): the caller presents it the old way. */
+int gegpu_interp_frames(uint32_t fbaddr, int fmt, int k, int set, void **out) {
+    if (!s_ready) return 0;
+    if (s_nbatch) submit_pending();
+    stats_tick();
+    if (k > GEGPU_HFR_MAX) k = GEGPU_HFR_MAX;
+    const uint32_t fba = fbaddr & 0x001FFFFFu;
+    Target *disp = NULL;
+    for (int i = 0; i < MAX_TGT; i++)
+        if (tgt_live(&s_tgts[i]) && s_tgts[i].fba == fba) { disp = &s_tgts[i]; break; }
+    const int ok = disp && disp->gpu_valid && (int)disp->fmt == (fmt & 3);
+    int n = 0;
+    if (s_fi_on && ok && k >= 2) {
+        int used = 0;
+        for (int o = 0; o < s_fi_nops; o++) if (s_fi_ops[o].tgt == (int)(disp - s_tgts)) used = 1;
+        for (int j = 1; used && j < k; j++) {
+            if (j == 1 ? !fi_seeds(0) : !fi_seeds(1)) break;
+            const int slot = fi_replay(disp, (float)j / (float)k);
+            if (slot < 0) break;
+            Shadow *sh = &s_shadow[slot];
+            void *img = hfr_out(set, n, sh->img, &sh->layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            if (!img) break;
+            out[n++] = img;
+        }
+    }
+    if (n == 0) s_cnt_interp_skip++;
+    if (s_fi_on) {                         /* next frame (as gegpu_interp_frame) */
+        s_fi_prev_ok = s_fi_ok && s_fi[s_fi_cur]->nd > 0;
+        s_fi_cur ^= 1;
+        fi_frame_clear(s_fi[s_fi_cur]);
+        s_fi_nops = 0; s_fi_nb = 0;
+        memset(s_fi_seeded, 0, sizeof(s_fi_seeded));
+        s_fi_draw = -1;
+        s_fi_ok = 1;
+    }
+    if (s_nverts > MAX_VERTS / 2) { gpu_idle(); s_nverts = 0; }
+    if (!ok) { s_cnt_present_cpu++; return 0; }
+    void *real = hfr_out(set, n, disp->img, &disp->layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    if (!real) return 0;
+    out[n++] = real;
+    s_cnt_present_gpu++;
+    return n;
+}
+
 /* Present: hand the GPU image straight to the swapchain. Returns 0 if this address is
  * not GPU-resident (CPU-written movie frames, pre-GPU content) — caller uses the
  * guest-VRAM path. */
@@ -2521,7 +2639,7 @@ int gegpu_set_scale(int sc) {
     if (!s_ready || sc < 1 || sc == s_sc) return s_sc;
     submit_pending();
     for (int i = 0; i < MAX_TGT; i++) if (tgt_live(&s_tgts[i])) target_readback(&s_tgts[i]);
-    vkDeviceWaitIdle(s_dev);
+    { sdl3vk_qlock(); vkDeviceWaitIdle(s_dev); sdl3vk_qunlock(); }
     fi_invalidate();
     s_cur = NULL; s_snap_src = NULL;
     for (int i = 0; i < MAX_TGT; i++) {
@@ -2550,6 +2668,8 @@ int gegpu_set_scale(int sc) {
     if (s_rsimg) { vkDestroyImage(s_dev, s_rsimg, NULL); vkFreeMemory(s_dev, s_rsimg_mem, NULL); }
     s_rsimg = VK_NULL_HANDLE; s_rsimg_mem = VK_NULL_HANDLE; s_rs_layout = VK_IMAGE_LAYOUT_UNDEFINED;
 
+    for (int i = 0; i < MAX_TGT; i++) plain_free(&s_seedbk[i]);
+    for (int i = 0; i < 2 * GEGPU_HFR_MAX; i++) plain_free(&s_hfr[i / GEGPU_HFR_MAX][i % GEGPU_HFR_MAX]);
     s_sc = sc;
     if (s_sc > 1 && !make_image(FB_W, FB_H, VK_FORMAT_R8G8B8A8_UNORM,
                                 VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
@@ -2625,9 +2745,9 @@ int gegpu_init(void) {
 
     if (!make_buffer(MAX_VERTS * sizeof(GpuVert), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
                      &s_vbuf, &s_vbuf_m, (void **)&s_vmap)) return 0;
-    if (!make_buffer(2 * (FI_MAX_DRAWS + 1) * sizeof(PushVS), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+    if (!make_buffer(FIVS_SLOTS * (FI_MAX_DRAWS + 1) * sizeof(PushVS), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
                      &s_fivs_buf, &s_fivs_m, (void **)&s_fivs_map)) return 0;
-    memset(s_fivs_map, 0, 2 * (FI_MAX_DRAWS + 1) * sizeof(PushVS));
+    memset(s_fivs_map, 0, FIVS_SLOTS * (FI_MAX_DRAWS + 1) * sizeof(PushVS));
     if (!make_buffer(1u << 20, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                      &s_xfer, &s_xfer_m, &s_xfer_map)) return 0;
     if (!make_buffer(UP_SIZE, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
@@ -2749,6 +2869,6 @@ void gegpu_shutdown(void) {
     submit_pending();
     ge_set_gpu_hooks(NULL);
     s_ready = 0;
-    vkDeviceWaitIdle(s_dev);
+    { sdl3vk_qlock(); vkDeviceWaitIdle(s_dev); sdl3vk_qunlock(); }
     /* process exit follows immediately; Vulkan objects die with the device */
 }
