@@ -472,12 +472,15 @@ static void cheats_run(uint32_t fbaddr, int fmt, uint32_t stride) {
     (void)sdl3vk_menu_events();
 }
 
+/* Resolution setting: saved, and applied right away (targets are re-made at the new size). */
+static void apply_render_scale(int v) {
+    sdl3vk_set_render_scale_cfg(v);
+    gegpu_set_scale(sdl3vk_rescale());
+}
+
 static void menu_run(uint32_t fbaddr, int fmt, uint32_t stride) {
     enum { M_RESUME = 1, M_CONTROLS, M_CHEATS, M_CAMSTYLE, M_FREEAIM, M_ANALOG, M_SPEED, M_INVX, M_INVY, M_RECENTER, M_RES, M_WIDE, M_FPS, M_SHOWFPS, M_GLOW, M_TEXFILT, M_UIFILT, M_UPSCALE, M_PROMPTS, M_INTRO, M_UPDATE, M_FULL, M_SHOT, M_QUIT, M_COUNT };
     int sel = M_RESUME;
-    const int active_scale = sdl3vk_render_scale();
-    static int boot_cfg = -1;                      /* render_scale setting the game started with */
-    if (boot_cfg < 0) boot_cfg = sdl3vk_render_scale_cfg();
     for (;;) {
         char buf[M_COUNT + 1][96];
         const char *lines[M_COUNT + 1];
@@ -498,9 +501,9 @@ static void menu_run(uint32_t fbaddr, int fmt, uint32_t stride) {
         snprintf(buf[M_INVX], 96, "Invert camera left/right:  %s", sr_twinstick_setting(SR_TS_INVERT_X) != 0.0f ? "On" : "Off");
         snprintf(buf[M_INVY], 96, "Invert camera up/down:  %s", sr_twinstick_setting(SR_TS_INVERT_Y) != 0.0f ? "On" : "Off");
         snprintf(buf[M_RECENTER], 96, "Camera returns behind Aya:  %s", sr_twinstick_setting(SR_TS_RECENTER) != 0.0f ? "On" : "Off");
-        const char *restart = cfg_scale != boot_cfg ? "  (restart to apply)" : "";
+        const char *restart = "";                  /* applied live (apply_render_scale) */
         if (cfg_scale <= 0)
-            snprintf(buf[M_RES], 96, "Resolution:  Auto  (now %dx)%s", active_scale, restart);
+            snprintf(buf[M_RES], 96, "Resolution:  Auto  (now %dx)%s", sdl3vk_render_scale(), restart);
         else
             snprintf(buf[M_RES], 96, "Resolution:  %dx  (%dx%d)%s", cfg_scale, 480 * cfg_scale, 272 * cfg_scale, restart);
         snprintf(buf[M_WIDE], 96, "Aspect ratio:  %s", sdl3vk_cfg_get("widescreen", 0) ? "Fill the window (wider view)" : "Original");
@@ -552,7 +555,7 @@ static void menu_run(uint32_t fbaddr, int fmt, uint32_t stride) {
                 int v = cfg_scale + dir;
                 if (v < 0) v = 6;
                 if (v > 6) v = 0;
-                sdl3vk_set_render_scale_cfg(v);
+                apply_render_scale(v);
                 break;
             }
             case M_GLOW: sdl3vk_set_glow(!sdl3vk_glow()); break;
@@ -622,8 +625,7 @@ extern void gegpu_set_filter(int ui, int v);
 static int settings_json(char *o, int cap) {
     int n = 0;
 #define J(...) do { if (n < cap) n += snprintf(o + n, (size_t)(cap - n), __VA_ARGS__); } while (0)
-    static int boot_res = -1;
-    if (boot_res < 0) boot_res = sdl3vk_render_scale_cfg();
+    const int boot_res = sdl3vk_render_scale_cfg();   /* applied live: nothing waits for a restart */
     const char *up = sr_update_available();
     J("{\"ver\":\"%s\",\"upd\":\"%s\",\"scale_now\":%d,\"boot_res\":%d,\"v\":{",
       sr_version(), up ? up : "", sdl3vk_render_scale(), boot_res);
@@ -659,7 +661,7 @@ static void settings_apply(const char *k, float v, int *close) {
     if      (!strcmp(k, "close")) *close = 1;
     else if (!strcmp(k, "quit")) { sdl3vk_shutdown(); _Exit(0); }
     else if (!strcmp(k, "shot")) sdl3vk_request_screenshot();
-    else if (!strcmp(k, "res")) sdl3vk_set_render_scale_cfg(iv < 0 ? 0 : iv > 6 ? 6 : iv);
+    else if (!strcmp(k, "res")) apply_render_scale(iv < 0 ? 0 : iv > 6 ? 6 : iv);
     else if (!strcmp(k, "wide")) sdl3vk_set_widescreen(iv != 0);
     else if (!strcmp(k, "fps60")) { gegpu_interp_set(iv != 0); sdl3vk_cfg_set("frame_interpolation", iv != 0); }
     else if (!strcmp(k, "glow")) sdl3vk_set_glow(iv != 0);

@@ -223,12 +223,10 @@ public class SettingsPanel extends FrameLayout {
                () -> {
                    int res = mV.optInt("res");
                    String d = res == 0
-                       ? L("Automático escolhe pelo aparelho (agora " + now + "x). Mais alto pesa na GPU.",
-                           "Auto picks one for this device (now " + now + "x). Higher costs GPU time.")
-                       : L("Rodando agora em " + now + "x. Mais alto pesa na GPU; 4x é pesado até em celular top.",
-                           "Running at " + now + "x now. Higher costs GPU time; 4x is heavy even on a flagship.");
-                   if (mV.optInt("res") != mState.optInt("boot_res"))
-                       d += L("  Reinicie o jogo para aplicar.", "  Restart the game to apply.");
+                       ? L("Automático escolhe pelo aparelho (" + now + "x ao abrir o menu). Muda na hora.",
+                           "Auto picks one for this device (" + now + "x when the menu opened). Applies at once.")
+                       : L(res + "x = " + (480 * res) + "×" + (272 * res) + ". Mais alto pesa na GPU; 4x é pesado até em celular top.",
+                           res + "x = " + (480 * res) + "×" + (272 * res) + ". Higher costs GPU time; 4x is heavy even on a flagship.");
                    return d;
                },
                new String[]{ L("Auto", "Auto"), "1x", "2x", "3x", "4x" }, new int[]{ 0, 1, 2, 3, 4 });

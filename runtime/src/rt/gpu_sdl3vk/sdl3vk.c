@@ -1329,6 +1329,42 @@ static int gpu_is_modest(const char *name) {
 }
 #endif
 
+/* The visible-region image GE frames are copied into before scaling to the window: its size
+ * follows the internal render scale (created at init, recreated by sdl3vk_rescale). */
+static int visimg_create(int sc) {
+    VkImageCreateInfo imi = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+    imi.imageType = VK_IMAGE_TYPE_2D;
+    imi.format = VK_FORMAT_B8G8R8A8_UNORM;
+    imi.extent.width = (uint32_t)(PSP_W * sc); imi.extent.height = (uint32_t)(PSP_H * sc); imi.extent.depth = 1;
+    imi.mipLevels = 1; imi.arrayLayers = 1;
+    imi.samples = VK_SAMPLE_COUNT_1_BIT;
+    imi.tiling = VK_IMAGE_TILING_OPTIMAL;
+    imi.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    imi.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (vkCreateImage(s_dev, &imi, NULL, &s_visimg) != VK_SUCCESS) return 0;
+    VkMemoryRequirements mr; vkGetImageMemoryRequirements(s_dev, s_visimg, &mr);
+    VkMemoryAllocateInfo mai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+    mai.allocationSize = mr.size;
+    mai.memoryTypeIndex = find_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (vkAllocateMemory(s_dev, &mai, NULL, &s_visimg_mem) != VK_SUCCESS) return 0;
+    return vkBindImageMemory(s_dev, s_visimg, s_visimg_mem, 0) == VK_SUCCESS;
+}
+
+/* Settings changed the render scale: work it out again (graphics.cfg / auto) and resize the
+ * presenter's image. Returns the new scale; the caller resizes the GE side (gegpu_set_scale). */
+int sdl3vk_rescale(void) {
+    const int old = s_scale;
+    s_scale = 0;
+    const int sc = sdl3vk_render_scale();
+    if (sc == old || !s_dev) return sc;
+    vkDeviceWaitIdle(s_dev);
+    if (s_visimg) vkDestroyImage(s_dev, s_visimg, NULL);
+    if (s_visimg_mem) vkFreeMemory(s_dev, s_visimg_mem, NULL);
+    s_visimg = VK_NULL_HANDLE; s_visimg_mem = VK_NULL_HANDLE;
+    if (!visimg_create(sc)) fprintf(stderr, "sdl3vk: could not resize for scale %d\n", sc);
+    return sc;
+}
+
 int sdl3vk_render_scale(void) {
     if (s_scale > 0) return s_scale;
     int want = 0;
@@ -1542,16 +1578,7 @@ int sdl3vk_init(const char *title) {
     VK_TRY(vkBindImageMemory(s_dev, s_fbimg, s_fbimg_mem, 0));
 
     /* GPU-rendered frames: the visible part of a target, at the internal render scale */
-    {
-        const int sc = sdl3vk_render_scale();
-        imi.extent.width = (uint32_t)(PSP_W * sc); imi.extent.height = (uint32_t)(PSP_H * sc);
-        VK_TRY(vkCreateImage(s_dev, &imi, NULL, &s_visimg));
-        vkGetImageMemoryRequirements(s_dev, s_visimg, &mr);
-        mai.allocationSize = mr.size;
-        mai.memoryTypeIndex = find_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-        VK_TRY(vkAllocateMemory(s_dev, &mai, NULL, &s_visimg_mem));
-        VK_TRY(vkBindImageMemory(s_dev, s_visimg, s_visimg_mem, 0));
-    }
+    if (!visimg_create(sdl3vk_render_scale())) return 0;
 
     if (!create_swapchain()) return 0;
 

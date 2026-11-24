@@ -30,6 +30,7 @@ int   gegpu_interp_enabled(void);
 void  gegpu_interp_set(int on);            /* takes effect from the next frame */
 
 void gegpu_shutdown(void);
+int  gegpu_set_scale(int sc);              /* change the render scale now (between frames) */
 
 #ifdef __cplusplus
 }

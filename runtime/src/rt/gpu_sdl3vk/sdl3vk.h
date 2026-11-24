@@ -76,6 +76,7 @@ void sdl3vk_set_render_scale_cfg(int v);
 int  sdl3vk_cfg_get(const char *key, int def);
 void sdl3vk_cfg_set(const char *key, int v);
 int  sdl3vk_fullscreen(void);
+int  sdl3vk_rescale(void);                  /* re-read the render scale setting, resize; returns it */
 void sdl3vk_set_fullscreen(int on);
 /* F12: the next presented frame is saved as a PNG in screenshots/ (1 once saved). */
 void sdl3vk_request_screenshot(void);

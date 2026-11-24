@@ -2512,6 +2512,62 @@ int gegpu_present(uint32_t fbaddr, int fmt, uint32_t stride) {
     return sdl3vk_present_image((void *)t->img);
 }
 
+/* ---- render scale change at runtime -------------------------------------------------------
+ * Everything sized by the scale (targets, depth buffers, interpolation shadows, the feedback
+ * snapshot, the 1x staging image) is written back / dropped and made again at the new size on
+ * demand. Targets go back to guest VRAM first so nothing on screen is lost: the next frame
+ * re-creates them from it. Called between frames (the settings panel, game paused). */
+int gegpu_set_scale(int sc) {
+    if (!s_ready || sc < 1 || sc == s_sc) return s_sc;
+    submit_pending();
+    for (int i = 0; i < MAX_TGT; i++) if (tgt_live(&s_tgts[i])) target_readback(&s_tgts[i]);
+    vkDeviceWaitIdle(s_dev);
+    fi_invalidate();
+    s_cur = NULL; s_snap_src = NULL;
+    for (int i = 0; i < MAX_TGT; i++) {
+        Shadow *sh = &s_shadow[i];
+        if (sh->fb) vkDestroyFramebuffer(s_dev, sh->fb, NULL);
+        if (sh->set_n) vkFreeDescriptorSets(s_dev, s_dpool_fix, 1, &sh->set_n);
+        if (sh->set_l) vkFreeDescriptorSets(s_dev, s_dpool_fix, 1, &sh->set_l);
+        if (sh->view) vkDestroyImageView(s_dev, sh->view, NULL);
+        if (sh->img) vkDestroyImage(s_dev, sh->img, NULL);
+        if (sh->mem) vkFreeMemory(s_dev, sh->mem, NULL);
+        memset(sh, 0, sizeof(*sh));
+        target_destroy(&s_tgts[i]);
+    }
+    for (int i = 0; i < MAX_DEP; i++) {
+        DepthEnt *d = &s_deps[i];
+        if (!d->used) continue;
+        if (d->view) vkDestroyImageView(s_dev, d->view, NULL);
+        if (d->img) vkDestroyImage(s_dev, d->img, NULL);
+        if (d->mem) vkFreeMemory(s_dev, d->mem, NULL);
+        memset(d, 0, sizeof(*d));
+    }
+    if (s_snap_n) vkFreeDescriptorSets(s_dev, s_dpool_fix, 1, &s_snap_n);
+    if (s_snap_l) vkFreeDescriptorSets(s_dev, s_dpool_fix, 1, &s_snap_l);
+    vkDestroyImageView(s_dev, s_snap_view, NULL);
+    vkDestroyImage(s_dev, s_snapimg, NULL); vkFreeMemory(s_dev, s_snapimg_mem, NULL);
+    if (s_rsimg) { vkDestroyImage(s_dev, s_rsimg, NULL); vkFreeMemory(s_dev, s_rsimg_mem, NULL); }
+    s_rsimg = VK_NULL_HANDLE; s_rsimg_mem = VK_NULL_HANDLE; s_rs_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+    s_sc = sc;
+    if (s_sc > 1 && !make_image(FB_W, FB_H, VK_FORMAT_R8G8B8A8_UNORM,
+                                VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                &s_rsimg, &s_rsimg_mem)) s_rsimg = VK_NULL_HANDLE;
+    if (!make_image(SW, SH, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                    &s_snapimg, &s_snapimg_mem) ||
+        !make_view(s_snapimg, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, &s_snap_view)) {
+        fprintf(stderr, "gegpu: out of memory changing the render scale\n");
+        return s_sc;
+    }
+    s_snap_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    s_snap_n = make_descriptor(s_snap_view, s_smp_n, s_dpool_fix);
+    s_snap_l = make_descriptor(s_snap_view, s_smp_l, s_dpool_fix);
+    gegpu_interp_set(s_fi_on);             /* interpolation restarts from a clean slate */
+    fprintf(stderr, "gegpu: internal resolution now %ux%u (scale %d)\n", DRAW_W * s_sc, FB_H * s_sc, s_sc);
+    return s_sc;
+}
+
 /* ---- init ----------------------------------------------------------------------------------- */
 
 static const GeGpuHooks k_hooks = {
