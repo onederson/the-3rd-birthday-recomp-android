@@ -384,6 +384,16 @@ static void destroy_swapchain(void) {
     if (s_swap) { vkDestroySwapchainKHR(s_dev, s_swap, NULL); s_swap = VK_NULL_HANDLE; }
 }
 
+/* When the swapchain must be rebuilt. Android reports SUBOPTIMAL on every acquire/present
+ * while the compositor does the rotation (we present IDENTITY instead of pre-rotating): the
+ * image is still valid there, and rebuilding on it meant a vkDeviceWaitIdle plus a new
+ * swapchain on every frame. */
+#ifdef __ANDROID__
+#define SWAP_STALE(r) ((r) == VK_ERROR_OUT_OF_DATE_KHR)
+#else
+#define SWAP_STALE(r) ((r) == VK_ERROR_OUT_OF_DATE_KHR || (r) == VK_SUBOPTIMAL_KHR)
+#endif
+
 static int create_swapchain(void) {
     VkSurfaceCapabilitiesKHR caps;
     VK_TRY(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(s_pdev, s_surf, &caps));
@@ -1782,7 +1792,7 @@ static int present_common(VkImage src, int srcw, int srch, int do_upload) {
         uint32_t idx = 0;
         VkResult ar = vkAcquireNextImageKHR(s_dev, s_swap, UINT64_MAX, s_sem_acq,
                                             VK_NULL_HANDLE, &idx);
-        if (ar == VK_ERROR_OUT_OF_DATE_KHR || ar == VK_SUBOPTIMAL_KHR) {
+        if (SWAP_STALE(ar)) {
             vkDeviceWaitIdle(s_dev);
             if (!create_swapchain()) return 1;   /* minimized: drop the frame, stay alive */
             continue;
@@ -1920,7 +1930,7 @@ static int present_common(VkImage src, int srcw, int srch, int do_upload) {
             }
         }
 
-        if (pr == VK_ERROR_OUT_OF_DATE_KHR || pr == VK_SUBOPTIMAL_KHR) {
+        if (SWAP_STALE(pr)) {
             vkDeviceWaitIdle(s_dev);
             create_swapchain();
         }

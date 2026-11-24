@@ -105,13 +105,42 @@ int sr_audio_init(void) {
  * BLOCK_FRAMES blocks from the ring, which is what the feeder thread does with waveOut. SDL
  * keeps the stream's own queue short, so the playhead still advances in real time and
  * sr_audio_queued() paces the game's blocking output calls the same way. */
+static unsigned s_blocks, s_starved;     /* blocks taken / taken before a playing channel filled them */
+
 static void SDLCALL sdl_pull(void *ud, SDL_AudioStream *st, int additional, int total) {
-    (void)ud; (void)total;
+    (void)ud; (void)total; (void)additional;
     static int16_t blk[BLOCK_FRAMES * 2];
-    while (additional > 0) {
+    /* Keep NUM_BLOCKS blocks queued ahead of the device, like waveOut's block queue: the game
+     * thread renders audio between frames, and this lead absorbs a slow frame instead of
+     * playing the gap as silence. */
+    while (SDL_GetAudioStreamQueued(st) < NUM_BLOCKS * (int)sizeof(blk)) {
+        EnterCriticalSection(&s_lock);
+        for (int ch = 0; ch < 8; ch++)       /* a channel that played recently but is short now */
+            if (s_chw[ch] + RING_FRAMES / 4 > s_play && s_chw[ch] > 0 && s_chw[ch] < s_play + BLOCK_FRAMES) {
+                s_starved++; break;
+            }
+        LeaveCriticalSection(&s_lock);
         take_block(blk);
+        s_blocks++;
         SDL_PutAudioStreamData(st, blk, (int)sizeof(blk));
-        additional -= (int)sizeof(blk);
+    }
+    static Uint64 t0;
+    const Uint64 now = SDL_GetTicks();
+    if (!t0) t0 = now;
+    if (now - t0 >= 5000) {
+        extern unsigned long g_audio_frames[8];
+        static unsigned long last[8];
+        char prod[160]; int pl = 0;
+        for (int ch = 0; ch < 8; ch++) {
+            const unsigned long d = g_audio_frames[ch] - last[ch];
+            last[ch] = g_audio_frames[ch];
+            if (d) pl += snprintf(prod + pl, sizeof(prod) - (size_t)pl, " ch%d %.0f%%", ch,
+                                  100.0 * d / 44100.0 / ((now - t0) / 1000.0));
+        }
+        prod[pl] = 0;
+        fprintf(stderr, "audio: %u blocks in %.1f s (%.0f%% of real time), %u short; produced:%s\n", s_blocks,
+                (now - t0) / 1000.0, 100.0 * s_blocks * BLOCK_FRAMES / 44100.0 / ((now - t0) / 1000.0), s_starved, prod);
+        t0 = now; s_blocks = s_starved = 0;
     }
 }
 

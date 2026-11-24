@@ -61,7 +61,10 @@ endif()
 add_library(game SHARED ${GEN_SRCS} "${RT}/game_glue.c" "${OUT}/mods_gen.c")
 target_include_directories(game PRIVATE "${RT}" "${RT}/platform" "${OUT}" "${OUT}/gen")
 target_compile_definitions(game PRIVATE SR_SDL3VK SR_GAME_DLL)
-# the generated chunks are huge: -O1 like the Windows build; sibling calls keep guest tail calls flat
-target_compile_options(game PRIVATE -O1 -foptimize-sibling-calls -fno-math-errno -w -std=gnu11
+# the generated chunks are huge (the Windows build uses -O1 for compile time); on a phone the game
+# code is a third of the frame, so T3B_GAME_OPT defaults to -O2. Sibling calls keep guest tail
+# calls flat; no strict aliasing for the generated memory accesses.
+set(T3B_GAME_OPT "-O2" CACHE STRING "optimization level of the generated game code")
+target_compile_options(game PRIVATE ${T3B_GAME_OPT} -fno-strict-aliasing -foptimize-sibling-calls -fno-math-errno -w -std=gnu11
                        -include "${RT}/platform/win_compat.h")
 target_link_options(game PRIVATE "-Wl,-z,max-page-size=16384")
