@@ -38,6 +38,10 @@ public class GameActivity extends SDLActivity implements SettingsPanel.Host {
                     RelativeLayout.LayoutParams.MATCH_PARENT,
                     RelativeLayout.LayoutParams.MATCH_PARENT));
             applyTouchPrefs();
+            // no system focus outline around the game (it appeared after using the settings
+            // panel with a controller: Android draws it on the focused surface in key mode)
+            for (int i = 0; i < mLayout.getChildCount(); i++)
+                mLayout.getChildAt(i).setDefaultFocusHighlightEnabled(false);
         }
 
         // Back (button or gesture) opens the game's settings menu: the runtime gets it as a key

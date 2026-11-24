@@ -89,6 +89,7 @@ public class SettingsPanel extends FrameLayout {
         setClickable(true);                // touches never reach the game under the panel
         setFocusable(true);
         setFocusableInTouchMode(true);
+        setDefaultFocusHighlightEnabled(false);   // the panel draws its own cursor
         build();
     }
 
@@ -220,8 +221,12 @@ public class SettingsPanel extends FrameLayout {
         int now = mState.optInt("scale_now", 2);
         choice("res", L("Resolução interna", "Internal resolution"),
                () -> {
-                   String d = L("Automático escolhe pelo aparelho (agora " + now + "x). Mais alto pesa na GPU.",
-                                "Auto picks one for this device (now " + now + "x). Higher costs GPU time.");
+                   int res = mV.optInt("res");
+                   String d = res == 0
+                       ? L("Automático escolhe pelo aparelho (agora " + now + "x). Mais alto pesa na GPU.",
+                           "Auto picks one for this device (now " + now + "x). Higher costs GPU time.")
+                       : L("Rodando agora em " + now + "x. Mais alto pesa na GPU; 4x é pesado até em celular top.",
+                           "Running at " + now + "x now. Higher costs GPU time; 4x is heavy even on a flagship.");
                    if (mV.optInt("res") != mState.optInt("boot_res"))
                        d += L("  Reinicie o jogo para aplicar.", "  Restart the game to apply.");
                    return d;
