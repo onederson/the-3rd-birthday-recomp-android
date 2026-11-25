@@ -226,17 +226,17 @@ public class SettingsPanel extends FrameLayout {
                    String d = res == 0
                        ? L("Automático escolhe pelo aparelho (" + now + "x ao abrir o menu). Muda na hora.",
                            "Auto picks one for this device (" + now + "x when the menu opened). Applies at once.")
-                       : L(res + "x = " + (480 * res) + "×" + (272 * res) + ". Mais alto pesa na GPU; 4x é pesado até em celular top.",
-                           res + "x = " + (480 * res) + "×" + (272 * res) + ". Higher costs GPU time; 4x is heavy even on a flagship.");
-                   return d;
+                       : L(res + "x = " + (480 * res) + "×" + (272 * res) + ".",
+                           res + "x = " + (480 * res) + "×" + (272 * res) + ".");
+                   return d + "\n" + deviceAdvice();
                },
                new String[]{ L("Auto", "Auto"), "1x", "2x", "3x", "4x" }, new int[]{ 0, 1, 2, 3, 4 });
         choice("wide", L("Proporção", "Aspect ratio"),
                () -> L("Preencher mostra mais cena nas laterais.", "Fill shows more of the scene at the sides."),
                new String[]{ L("Original", "Original"), L("Preencher a tela", "Fill the screen") }, null);
-        toggle("hudedges", L("HUD nas bordas", "HUD at the screen edges"),
-               L("Com Preencher a tela, leva vida, arma e radar para os cantos da tela.",
-                 "With Fill the screen, moves health, weapon and radar to the corners of the screen."));
+        toggle("hudedges", L("HUD nas bordas (experimental)", "HUD at the screen edges (experimental)"),
+               L("Com Preencher a tela, leva vida, arma e radar para os cantos. Pode partir caixas de diálogo e menus ao meio.",
+                 "With Fill the screen, moves health, weapon and radar to the corners. Can split dialogue boxes and menus apart."));
         {
             // 30 = the game's own frames; 60 and up add in-between frames, up to the display's rate
             java.util.ArrayList<Integer> r = new java.util.ArrayList<>();
@@ -249,11 +249,12 @@ public class SettingsPanel extends FrameLayout {
             choice("fps", L("Quadros por segundo", "Frame rate"),
                    () -> {
                        int f = mV.optInt("fps");
-                       if (f <= 30) return L("Os 30 quadros do próprio jogo.", "The game's own 30 frames.");
-                       if (f <= 60) return L("Cria quadros intermediários. Volta a 30 sozinho se o aparelho não acompanhar.",
-                                             "Adds in-between frames. Drops back to 30 on its own if the device can't keep up.");
-                       return L("A tela passa para " + f + " Hz e o jogo cria vários quadros intermediários por quadro. Bem mais pesado na GPU: combine com 1x ou 2x.",
-                                "The display switches to " + f + " Hz and the game makes several in-between frames per frame. Much heavier on the GPU: pair with 1x or 2x.");
+                       String live = liveFps(f);
+                       if (f <= 30) return L("Os 30 quadros do próprio jogo.", "The game's own 30 frames.") + live;
+                       if (f <= 60) return L("Cria quadros intermediários. Se o aparelho não acompanhar, baixa sozinho.",
+                                             "Adds in-between frames. Lowers itself if the device can't keep up.") + live;
+                       return L("A tela passa para " + f + " Hz e o jogo cria vários quadros intermediários por quadro. Se o aparelho não acompanhar, baixa sozinho (" + f + " → 120 → 90 → 60) e tenta subir de novo.",
+                                "The display switches to " + f + " Hz and the game makes several in-between frames per frame. If the device can't keep up it steps down on its own and tries again later.") + live;
                    },
                    labels, vals);
         }
@@ -463,6 +464,31 @@ public class SettingsPanel extends FrameLayout {
             boolean adjust(int dir) { int want = dir > 0 ? 1 : 0; if (mV.optInt(key) != want) activate(); return true; }
         };
         add(it, row);
+    }
+
+    /** What this device handles, measured on a Snapdragon 888 (Adreno 660); modest GPUs get the
+     *  1x advice the auto resolution picks for them. */
+    private String deviceAdvice() {
+        if (mV.optInt("gpu_modest") != 0)
+            return L("Neste aparelho: 1x e 60 fps. Acima disso o jogo tende a ficar lento.",
+                     "On this device: 1x and 60 fps. Above that the game tends to slow down.");
+        return L("Neste aparelho (recomendado): 144 fps até 2x · 120 fps até 3x · 60 fps até 4x. xBRZ 4x pesa ainda mais.",
+                 "On this device (recommended): 144 fps up to 2x · 120 fps up to 3x · 60 fps up to 4x. xBRZ 4x adds more.");
+    }
+
+    /** The rate actually reaching the screen when the menu opened, and whether the device held the choice. */
+    private String liveFps(int want) {
+        int shown = mV.optInt("perf_fps"), cap = mV.optInt("perf_cap");
+        if (shown <= 0) return "";
+        String s = L("\nAgora: " + shown + " fps na tela.", "\nNow: " + shown + " fps on screen.");
+        if (want > 60 && cap > 0 && cap < want - 5) {
+            int res = mV.optInt("res");
+            s += L(" O aparelho não aguentou " + want + " e baixou para " + cap + "."
+                     + (res == 0 || res > 2 ? " Para chegar a " + want + ", use 2x." : " Tente uma resolução menor ou desligue o xBRZ."),
+                   " The device couldn't hold " + want + " and dropped to " + cap + "."
+                     + (res == 0 || res > 2 ? " For " + want + ", use 2x." : " Try a lower resolution or turn off xBRZ."));
+        }
+        return s;
     }
 
     private void choice(String key, String title, Desc desc, String[] labels, int[] values) {

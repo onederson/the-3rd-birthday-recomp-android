@@ -59,13 +59,27 @@ class Ctrl:
         self.cmd(f"btn {m:x} {frames}"); time.sleep(after)
 
 
-def route_new(c):
-    """Title -> new game -> gameplay. Cutscenes skipped with start / cross."""
-    time.sleep(8)
-    c.press("cross", after=4); c.press("start", after=4)
-    c.press("cross", after=2); c.press("cross", after=2)
-    c.press("up");
-    for _ in range(3): c.press("cross", after=1.5)
+def wait_title(serial, timeout=60):
+    """Until the logos are over (run.err says 'intro: done'; skip_intro=1) or the timeout."""
+    t_end = time.time() + timeout
+    while time.time() < t_end:
+        if "intro: done" in adb(serial, "shell", f"grep -m1 'intro: done' {DATA}/run.err"): return True
+        time.sleep(1)
+    return False
+
+
+def route_new(c, serial="192.168.3.51:5555"):
+    """Title -> new game -> gameplay. Cutscenes skipped with start / cross.
+    Timing alone was flaky (start pressed during the logos, the menu cursor then sat on Load
+    Game): wait for the title, press start, the menu opens on Load Game, up = New Game."""
+    if wait_title(serial):
+        time.sleep(4)
+        c.press("start", after=4)
+    else:                           # intro not skipped: the old blind sequence
+        c.press("cross", after=4); c.press("start", after=4)
+        c.press("cross", after=2); c.press("cross", after=2)
+    c.press("up", after=1.5)
+    for _ in range(3): c.press("cross", after=2)
     for _ in range(12):            # skip intro scenes / dialogs
         c.press("start", after=1.2); c.press("cross", after=1.2)
     # the last start + cross leave the pause menu's map open: close both
@@ -109,7 +123,7 @@ def main():
         adb(s, "shell", "am", "start", "-n", f"{PKG}/.GameActivity")
     adb(s, "forward", f"tcp:{a.port}", "localabstract:t3bctrl")
     c = Ctrl(a.port)
-    if a.route == "new" and not a.no_launch: route_new(c)
+    if a.route == "new" and not a.no_launch: route_new(c, a.serial)
     if a.walk: walk(c, a.secs)
     else: time.sleep(a.secs)
     if a.shot:

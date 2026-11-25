@@ -259,7 +259,13 @@ public class GameActivity extends SDLActivity implements SettingsPanel.Host {
 
     @Override
     public boolean dispatchGenericMotionEvent(MotionEvent event) {
-        if (mSettings != null && mSettings.isOpen() && mSettings.handleMotion(event)) return true;
+        if (mSettings != null && mSettings.isOpen()) {
+            // the game (paused) still follows the sticks, triggers and hat: a stick held when the
+            // panel opened must be seen returning to the centre, or Aya keeps running / the
+            // camera keeps turning after the panel closes until the stick is moved again
+            boolean used = mSettings.handleMotion(event);
+            return super.dispatchGenericMotionEvent(event) || used;
+        }
         if (isPhysicalController(event.getSource(), event.getDevice())) controllerUsed();
         return super.dispatchGenericMotionEvent(event);
     }

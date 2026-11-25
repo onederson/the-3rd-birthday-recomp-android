@@ -804,6 +804,8 @@ static void label_copy(const Label *L, VkImage dst, int x, int y) {
 
 /* FPS counter: frames shown per second and game frames per second (sceDisplaySetFrameBuf). */
 void sdl3vk_fps_game_frame(void) { s_fps_game++; }
+int  sdl3vk_fps_shown(void) { return s_fps_v; }
+int  sdl3vk_gpu_modest(void) { return s_gpu_modest; }      /* frames that reached the screen last second */
 int  sdl3vk_show_fps(void) {
     if (s_show_fps < 0) { const char *e = getenv("SR_SHOWFPS"); s_show_fps = e ? atoi(e) : sdl3vk_cfg_get("show_fps", 0); }
     return s_show_fps;

@@ -834,9 +834,40 @@ typedef struct CVtx CVtx;
 static void ws_clip_x(uint32_t addr, const VFmt *vf, float *x, float *y);
 static float s_draw_ws = 1.0f;   /* x scale for the current draw (1 = untouched) */
 static float s_draw_wsa = 0.0f;  /* ... and its anchor in NDC: -1 left edge, 0 centre, 1 right edge */
-int g_ge_hud_edges = 1;          /* widescreen: HUD pieces move to the nearest screen edge (graphics.cfg hud_edges) */
+int g_ge_hud_edges = 0;          /* widescreen: HUD pieces move to the nearest screen edge (graphics.cfg hud_edges) */
 static int   s_draw_ws_skip = 0; /* flat draw entirely off the PSP screen: squeezing would show it */
 static int ws_big_on_screen(const VFmt *vf, uint32_t vbase, uint32_t ibase, int idxfmt, int count);
+/* HUD anchoring. Only pieces that touch the PSP screen's left or right edge (health, weapon,
+ * radar, side tabs) move to that edge of the wide screen, and so does whatever is drawn inside
+ * such a piece later in the frame (the ammo count on the weapon panel). Everything else stays
+ * centred together: a text box is drawn in many pieces, and anchoring each by its own position
+ * tore it apart. */
+#define WS_BOXES 128
+static struct { float lx, hx, ly, hy, anchor; } s_ws_box[WS_BOXES];
+static int s_ws_nbox = 0;
+void ge_ws_frame(void) { s_ws_nbox = 0; }
+static float ws_hud_anchor(float lx, float hx, float ly, float hy) {
+    const float cx = (lx + hx) * 0.5f, cy = (ly + hy) * 0.5f;
+    float best = 1e30f, anchor = 240.0f;
+    for (int i = 0; i < s_ws_nbox; i++) {         /* inside an edge panel: follow it */
+        if (cx < s_ws_box[i].lx - 1.0f || cx > s_ws_box[i].hx + 1.0f ||
+            cy < s_ws_box[i].ly - 1.0f || cy > s_ws_box[i].hy + 1.0f) continue;
+        const float area = (s_ws_box[i].hx - s_ws_box[i].lx) * (s_ws_box[i].hy - s_ws_box[i].ly);
+        if (area < best) { best = area; anchor = s_ws_box[i].anchor; }
+    }
+    if (best < 1e30f) return anchor;
+    if (hx - lx <= 240.0f) {
+        if (lx < 24.0f) anchor = 0.0f;
+        else if (hx > 456.0f) anchor = 480.0f;
+    }
+    if (anchor != 240.0f && s_ws_nbox < WS_BOXES) {
+        s_ws_box[s_ws_nbox].lx = lx; s_ws_box[s_ws_nbox].hx = hx;
+        s_ws_box[s_ws_nbox].ly = ly; s_ws_box[s_ws_nbox].hy = hy;
+        s_ws_box[s_ws_nbox].anchor = anchor; s_ws_nbox++;
+    }
+    return anchor;
+}
+
 static void ws_decide(const VFmt *vf, uint32_t vbase, uint32_t ibase, int idxfmt, int count) {
     s_draw_ws = 1.0f; s_draw_wsa = 0.0f; s_draw_ws_skip = 0; ge.ws_clip = 0; ge.ws_anchor = 240.0f;
     if (g_ge_ws <= 1.001f || ge.fbw != 512 || (ge.fbp & 0xFFFFFF) >= 0x110000) return;
@@ -885,8 +916,7 @@ static void ws_decide(const VFmt *vf, uint32_t vbase, uint32_t ibase, int idxfmt
     /* HUD on a wide screen: a piece in the left or right third keeps its distance to that edge of
      * the screen instead of to the centre (health bottom right, weapon bottom left, radar...). */
     if (g_ge_hud_edges) {
-        const float cx = (lx + hx) * 0.5f;
-        ge.ws_anchor = cx < 160.0f ? 0.0f : cx > 320.0f ? 480.0f : 240.0f;
+        ge.ws_anchor = ws_hud_anchor(lx, hx, ly, hy);
         s_draw_wsa = ge.ws_anchor / 240.0f - 1.0f;
     }
     ge.ws_clip = 1;   /* what lay off the PSP screen stays hidden (HUD panels parked at the edge) */
