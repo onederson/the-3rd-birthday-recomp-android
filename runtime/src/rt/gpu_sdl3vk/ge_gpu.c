@@ -205,6 +205,18 @@ static VkImageView s_snap_view; static VkImageLayout s_snap_layout;
 static VkSampler s_smp_n, s_smp_l;         /* shared nearest/linear samplers (clamp) */
 static VkDescriptorSet s_snap_n, s_snap_l;
 static Target *s_snap_src = NULL;          /* what the snapshot currently holds */
+static uint32_t s_snap_w, s_snap_h;        /* the part of it copied (image pixels from 0,0) */
+/* Image pixels of `t` a feedback read needs: its row width, and the rows down to the last one
+ * the texture touches (+1 for the bilinear neighbour). The glow buffer is 128x64 of a target
+ * the size of the screen: copying all of it moved 1920x1088 pixels at 4x for 512x256 used. */
+static void snap_extent(const Target *t, uint32_t pix, uint32_t rowpx, uint32_t h, uint32_t *w_out, uint32_t *h_out) {
+    uint64_t w = (uint64_t)t->stride * (uint64_t)s_sc;
+    const uint64_t last = (uint64_t)pix + (uint64_t)(h ? h : 1) * (rowpx ? rowpx : t->stride);
+    uint64_t r = ((last + t->stride - 1) / (t->stride ? t->stride : 1) + 1) * (uint64_t)s_sc;
+    if (!t->stride || w > SW || w == 0) w = SW;
+    if (r > SH || r == 0) r = SH;
+    *w_out = (uint32_t)w; *h_out = (uint32_t)r;
+}
 
 /* Palettes for "depal" draws (a render target sampled as a CLUT16/CLUT32 texture): each
  * row of this image holds one decoded palette (entry i at x = i), bound as set 1. Rows are
@@ -252,7 +264,7 @@ typedef struct {
     FiOcc  o[FI_HASH];
 } FiFrame;
 enum { FI_OP_RENDER, FI_OP_SNAP };
-typedef struct { int type, tgt; uint32_t b0, nb; } FiOp;
+typedef struct { int type, tgt; uint32_t b0, nb; } FiOp;   /* FI_OP_SNAP: b0 x nb = copied extent */
 
 static int      s_fi_on = 0;               /* interpolation enabled (graphics.cfg / SR_INTERP) */
 static int      s_fi_mem = 0;              /* recording buffers allocated */
@@ -1837,7 +1849,9 @@ static void build_state(int persp, int sprite, Batch *b) {
                     /* feedback loop: sample a snapshot copy; reuse the previous snapshot
                      * while nothing new has rendered into the target */
                     if (s_nbatch) submit_pending();
-                    if (s_snap_src != src || s_snap_srcgen != src->render_gen) {
+                    uint32_t need_w, need_h;
+                    snap_extent(src, pix, g->tex_bufw ? g->tex_bufw : src->stride, g->tex_h, &need_w, &need_h);
+                    if (s_snap_src != src || s_snap_srcgen != src->render_gen || need_w > s_snap_w || need_h > s_snap_h) {
                         if (cmd_begin()) {
                             to_layout(s_cmd, src->img, VK_IMAGE_ASPECT_COLOR_BIT, &src->layout,
                                       VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
@@ -1847,7 +1861,7 @@ static void build_state(int persp, int sprite, Batch *b) {
                             ic.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
                             ic.srcSubresource.layerCount = 1;
                             ic.dstSubresource = ic.srcSubresource;
-                            ic.extent.width = SW; ic.extent.height = SH; ic.extent.depth = 1;
+                            ic.extent.width = need_w; ic.extent.height = need_h; ic.extent.depth = 1;
                             vkCmdCopyImage(s_cmd, src->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                            s_snapimg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
                             to_layout(s_cmd, s_snapimg, VK_IMAGE_ASPECT_COLOR_BIT, &s_snap_layout,
@@ -1858,11 +1872,12 @@ static void build_state(int persp, int sprite, Batch *b) {
                         }
                         s_snap_src = src;
                         s_snap_srcgen = src->render_gen;
+                        s_snap_w = need_w; s_snap_h = need_h;
                         s_cnt_snap++;
                         if (s_fi_on && s_fi_ok) {
                             if (s_fi_nops < FI_MAX_OPS) {
                                 FiOp *op = &s_fi_ops[s_fi_nops++];
-                                op->type = FI_OP_SNAP; op->tgt = (int)(src - s_tgts); op->b0 = op->nb = 0;
+                                op->type = FI_OP_SNAP; op->tgt = (int)(src - s_tgts); op->b0 = need_w; op->nb = need_h;
                             } else fi_invalidate();
                         }
                     }
@@ -2589,7 +2604,7 @@ static int fi_replay(Target *disp, float t) {
             VkImageCopy ic = {0};
             ic.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT; ic.srcSubresource.layerCount = 1;
             ic.dstSubresource = ic.srcSubresource;
-            ic.extent.width = SW; ic.extent.height = SH; ic.extent.depth = 1;
+            ic.extent.width = op->b0 ? op->b0 : SW; ic.extent.height = op->nb ? op->nb : SH; ic.extent.depth = 1;
             vkCmdCopyImage(s_cmd, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s_snapimg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
             to_layout(s_cmd, s_snapimg, VK_IMAGE_ASPECT_COLOR_BIT, &s_snap_layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
             to_layout(s_cmd, src, VK_IMAGE_ASPECT_COLOR_BIT, sl, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
