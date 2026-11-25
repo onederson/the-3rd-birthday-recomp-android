@@ -1894,6 +1894,27 @@ static void barrier(VkCommandBuffer cmd, VkImage img,
     vkCmdPipelineBarrier(cmd, src_st, dst_st, 0, 0, NULL, 0, NULL, 1, &mb);
 }
 
+/* The window's surface went away under us: on Android, leaving the app (home / recent apps)
+ * destroys the native window and coming back makes a new one, while the old VkSurface keeps
+ * failing ("BufferQueue has been abandoned") and the screen stays black with the game running.
+ * Drop the swapchain and the surface and make both again from the window's current native
+ * window; while the app is in the background there is none yet, so retry at most every 250 ms. */
+static int surface_rebuild(void) {
+    static Uint64 next_try = 0;
+    const Uint64 now = SDL_GetTicks();
+    if (now < next_try) return 0;
+    next_try = now + 250;
+    { sdl3vk_qlock(); vkDeviceWaitIdle(s_dev); sdl3vk_qunlock(); }
+    destroy_swapchain();
+    if (s_surf) { vkDestroySurfaceKHR(s_inst, s_surf, NULL); s_surf = VK_NULL_HANDLE; }
+    if (!SDL_Vulkan_CreateSurface(s_win, s_inst, NULL, &s_surf)) { s_surf = VK_NULL_HANDLE; return 0; }
+    VkBool32 ok = VK_FALSE;
+    vkGetPhysicalDeviceSurfaceSupportKHR(s_pdev, s_qfam, s_surf, &ok);
+    if (!ok || !create_swapchain()) return 0;
+    fprintf(stderr, "sdl3vk: window surface re-created (%ux%u)\n", s_swap_ext.width, s_swap_ext.height);
+    return 1;
+}
+
 /* Common present: blit `src` (already TRANSFER_SRC_OPTIMAL; srcw x srch source region)
  * onto the swapchain with aspect-correct letterboxing. upload!=NULL additionally
  * records the staging->s_fbimg copy first (the CPU framebuffer path). */
@@ -1903,9 +1924,20 @@ static int present_locked(VkImage src, int srcw, int srch, int do_upload) {
          * buffer and acquire semaphore are reused */
         s_cmd = s_pcmd[s_pf]; s_fence = s_pfence[s_pf]; s_sem_acq = s_psem_acq[s_pf];
         vkWaitForFences(s_dev, 1, &s_fence, VK_TRUE, UINT64_MAX);
+        if (!s_swap || !s_surf) {                /* lost earlier, not made again yet */
+            if (!surface_rebuild()) return 1;
+        }
         uint32_t idx = 0;
         VkResult ar = vkAcquireNextImageKHR(s_dev, s_swap, UINT64_MAX, s_sem_acq,
                                             VK_NULL_HANDLE, &idx);
+        if (ar == VK_ERROR_SURFACE_LOST_KHR || ar == VK_ERROR_NATIVE_WINDOW_IN_USE_KHR
+#ifdef __ANDROID__
+            || (ar < 0 && !SWAP_STALE(ar))      /* Adreno reports an abandoned window as other errors too */
+#endif
+            ) {
+            if (!surface_rebuild()) return 1;
+            continue;
+        }
         if (SWAP_STALE(ar)) {
             { sdl3vk_qlock(); vkDeviceWaitIdle(s_dev); sdl3vk_qunlock(); }
             if (!create_swapchain()) return 1;   /* minimized: drop the frame, stay alive */
@@ -2049,7 +2081,8 @@ static int present_locked(VkImage src, int srcw, int srch, int do_upload) {
             }
         }
 
-        if (SWAP_STALE(pr)) {
+        if (pr == VK_ERROR_SURFACE_LOST_KHR) surface_rebuild();
+        else if (SWAP_STALE(pr)) {
             { sdl3vk_qlock(); vkDeviceWaitIdle(s_dev); sdl3vk_qunlock(); }
             create_swapchain();
         }
