@@ -1,8 +1,9 @@
+import os
 """GPU ms per game frame by kind, per variant: python gt.py "label|set k v;set k v" ..."""
 import sys, time, re
 sys.path.insert(0, r"C:\Users\Vendel\Desktop\Projetos\13birthdy\port\scripts")
 import android_drive as d
-S = "192.168.3.58:5555"
+S = os.environ.get("ANDROID_SERIAL", "ZY22FGSD34")
 d.adb(S, "forward", "tcp:7777", "localabstract:t3bctrl")
 c = d.Ctrl(7777)
 for arg in sys.argv[1:]:

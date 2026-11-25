@@ -668,28 +668,59 @@ static VkRect2D batches_area(const Batch *b, uint32_t n) {
  * later pass reads this depth, so it need not be written back either. Load/store ops don't
  * affect render pass compatibility: the same pipelines and framebuffers work with all of them. */
 static uint8_t s_cov[FB_H][512];
+/* What a draw writes no matter what was there before: bit 1 all of color+alpha, bit 2 depth.
+ * 0 when its result depends on the old content (blending, a depth or alpha test that can fail,
+ * the minz/maxz discard, alpha kept by the mask). GE clear mode, or an ordinary opaque draw:
+ * this game clears the screen with plain untextured sprites (stencil REPLACE writes alpha). */
+static int batch_overwrites(const Batch *d) {
+    const uint32_t fl = (uint32_t)d->pc.cfg[0] >> 8;
+    if (!(fl & F_CLEAR)) {
+        if (d->key.blend_on || (d->pc.cfg[1] & 7) != 1 || (fl & F_PERSP)) return 0;
+        if (d->key.ztest && d->key.zfunc != VK_COMPARE_OP_ALWAYS) return 0;
+    }
+    return (d->key.cmask == 0xF ? 1 : 0) | (d->key.zwrite ? 2 : 0);
+}
 static VkRenderPass pass_rp(const Batch *b, uint32_t n, VkRect2D a, int keep_depth) {
     if (!n || s_full_area || !s_rp_v[7]) return s_rp;
     const Batch *c = &b[0];
     {   /* SR_CTRL "drawlog": how the first draw of each pass of that frame looks */
         extern volatile int g_drawlog_on;
         if (g_drawlog_on)
-            fprintf(stderr, "PASSDBG n %u area %d,%d %ux%u | b0 flags %x count %u cmask %x zw %d zt %d blend %d sc %d,%d %dx%d\n",
+            fprintf(stderr, "PASSDBG n %u area %d,%d %ux%u | b0 flags %x count %u cmask %x zw %d zt %d zf %d at %x blend %d ow %d sc %d,%d %dx%d\n",
                     n, a.offset.x, a.offset.y, a.extent.width, a.extent.height, (unsigned)c->pc.cfg[0] >> 8, c->count,
-                    c->key.cmask, c->key.zwrite, c->key.ztest, c->key.blend_on, c->sx, c->sy, c->sw, c->sh);
+                    c->key.cmask, c->key.zwrite, c->key.ztest, c->key.zfunc, (unsigned)c->pc.cfg[1], c->key.blend_on,
+                    batch_overwrites(c), c->sx, c->sy, c->sw, c->sh);
     }
     int v = keep_depth ? 0 : 4;
-    if (((uint32_t)c->pc.cfg[0] >> 8) & F_CLEAR) {
+    const int ow = batch_overwrites(c);
+    if (ow) {
         /* PSP pixels the leading clears cover (each sprite: 6 vertices forming a rectangle) */
         const int ax0 = a.offset.x / s_sc, ay0 = a.offset.y / s_sc;
         const int ax1 = (a.offset.x + (int)a.extent.width + s_sc - 1) / s_sc;
         const int ay1 = (a.offset.y + (int)a.extent.height + s_sc - 1) / s_sc;
         if (ax1 <= 512 && ay1 <= FB_H) {
             for (int y = ay0; y < ay1; y++) memset(&s_cov[y][ax0], 0, (size_t)(ax1 - ax0));
+            extern volatile int g_drawlog_on;
             for (uint32_t i = 0; i < n; i++) {
                 const Batch *d = &b[i];
-                if (!(((uint32_t)d->pc.cfg[0] >> 8) & F_CLEAR) || d->key.cmask != c->key.cmask ||
-                    d->key.zwrite != c->key.zwrite || d->count % 6) break;
+                if (batch_overwrites(d) != ow || d->count % 6) {
+                    if (g_drawlog_on)
+                        fprintf(stderr, "PASSCOV stop at b%u: ow %d/%d flags %x cmask %x zw %d count %u\n", i,
+                                batch_overwrites(d), ow, (unsigned)d->pc.cfg[0] >> 8, d->key.cmask, d->key.zwrite, d->count);
+                    break;
+                }
+                if (g_drawlog_on) {
+                    float bx0 = 1e9f, by0 = 1e9f, bx1 = -1e9f, by1 = -1e9f;
+                    for (uint32_t k = d->first; k < d->first + d->count; k++) {
+                        const GpuVert *w = &s_vmap[k];
+                        if (w->x < bx0) bx0 = w->x;
+                        if (w->x > bx1) bx1 = w->x;
+                        if (w->y < by0) by0 = w->y;
+                        if (w->y > by1) by1 = w->y;
+                    }
+                    fprintf(stderr, "PASSCOV b%u: %u sprites verts %.2f,%.2f..%.2f,%.2f sc %d,%d %dx%d\n", i, d->count / 6,
+                            bx0, by0, bx1, by1, d->sx, d->sy, d->sw, d->sh);
+                }
                 for (uint32_t g = 0; g < d->count; g += 6) {
                     const GpuVert *q = &s_vmap[d->first + g];
                     float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f, ar = 0.0f;
@@ -704,7 +735,11 @@ static VkRenderPass pass_rp(const Batch *b, uint32_t n, VkRect2D a, int keep_dep
                         }
                     }
                     const float bb = (x1 - x0) * (y1 - y0);
-                    if (bb <= 0.0f || fabsf(ar - bb) > bb * 0.002f) continue;   /* not a solid rectangle */
+                    if (bb <= 0.0f || fabsf(ar - bb) > bb * 0.002f) {   /* not a solid rectangle */
+                        if (g_drawlog_on)
+                            fprintf(stderr, "PASSCOV b%u sprite %u not a rectangle: area %.2f bbox %.2f\n", i, g / 6, ar, bb);
+                        continue;
+                    }
                     int cx0 = (int)ceilf(x0 > (float)d->sx ? x0 : (float)d->sx);
                     int cy0 = (int)ceilf(y0 > (float)d->sy ? y0 : (float)d->sy);
                     int cx1 = (int)floorf(x1 < (float)(d->sx + d->sw) ? x1 : (float)(d->sx + d->sw));
@@ -718,10 +753,20 @@ static VkRenderPass pass_rp(const Batch *b, uint32_t n, VkRect2D a, int keep_dep
             }
             int full = 1;
             for (int y = ay0; y < ay1 && full; y++)
-                for (int x = ax0; x < ax1; x++) if (!s_cov[y][x]) { full = 0; break; }
+                for (int x = ax0; x < ax1; x++) if (!s_cov[y][x]) {
+                    full = 0;
+                    if (g_drawlog_on) {
+                        int nmiss = 0;   /* how much is uncovered, to tell a seam from a missing strip */
+                        for (int yy = ay0; yy < ay1; yy++)
+                            for (int xx = ax0; xx < ax1; xx++) nmiss += !s_cov[yy][xx];
+                        fprintf(stderr, "PASSCOV area %d,%d..%d,%d first hole %d,%d, %d px uncovered\n",
+                                ax0, ay0, ax1, ay1, x, y, nmiss);
+                    }
+                    break;
+                }
             if (full) {
-                if (c->key.cmask == 0xF) { v |= 1; s_cnt_noload[0]++; }
-                if (c->key.zwrite) { v |= 2; s_cnt_noload[1]++; }
+                if (ow & 1) { v |= 1; s_cnt_noload[0]++; }
+                if (ow & 2) { v |= 2; s_cnt_noload[1]++; }
             }
         }
     }

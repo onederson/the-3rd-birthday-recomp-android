@@ -1,9 +1,10 @@
+import os
 """In the running game (already in the street): python bench.py res:fps [res:fps ...]
 Per config: set it live, walk 10 s, then 20 s of samples (GPU busy/freq, CPU threads, HFR, SCHEDSTAT)."""
 import sys, time, threading
 sys.path.insert(0, r"C:\Users\Vendel\Desktop\Projetos\13birthdy\port\scripts")
 import android_drive as d
-S = "192.168.3.58:5555"
+S = os.environ.get("ANDROID_SERIAL", "ZY22FGSD34")
 d.adb(S, "forward", "tcp:7777", "localabstract:t3bctrl")
 c = d.Ctrl(7777)
 SECS = int(__import__("os").environ.get("SECS", "20"))
