@@ -477,7 +477,10 @@ static void cheats_run(uint32_t fbaddr, int fmt, uint32_t stride) {
 
 /* Ask the display for the frame rate in use (Android: a display mode of that rate; 60 when
  * in-between frames are off, which also paces 30 fps evenly). */
+static void adapt_reset(void);
+static void adapt_hold(double secs);
 static void display_refresh_apply(void) {
+    adapt_reset();
 #ifdef __ANDROID__
     extern void sa_set_refresh(int hz);
     const int hz = gegpu_interp_enabled() ? sdl3vk_refresh_cfg() : 60;
@@ -491,6 +494,7 @@ static void apply_render_scale(int v) {
     sdl3vk_pq_wait(-1);
     sdl3vk_set_render_scale_cfg(v);
     gegpu_set_scale(sdl3vk_rescale());
+    adapt_reset();
 }
 
 static void menu_run(uint32_t fbaddr, int fmt, uint32_t stride) {
@@ -816,6 +820,23 @@ int gui_dialog(const char *title, const char *const *items, int n, const char *c
                int *sel, const char *help) { (void)title; (void)items; (void)n; (void)details; (void)sel; (void)help; return -1; }
 #endif
 
+/* Opening the menu, changing the resolution or the display rate stalls the game thread for a
+ * moment: the vblanks that arrive late then say nothing about the device's speed. The frame-rate
+ * adaptation ignores them for a few seconds (adapt_hold), and a new resolution / fps setting
+ * starts again from the full rate (adapt_reset). */
+static double s_adapt_grace = 0.0;
+static double adapt_now(void) {
+    LARGE_INTEGER c; QueryPerformanceCounter(&c);
+    return (double)c.QuadPart / (double)s_freq.QuadPart;
+}
+static void adapt_hold(double secs) {
+    const double t = adapt_now() + secs;
+    if (t > s_adapt_grace) s_adapt_grace = t;
+}
+static int s_hfr_backoff = 0;           /* failed raises in a row (hfr_adapt) */
+static void adapt_reset(void) { s_hfr_cap = 99; s_hfr_backoff = 0; adapt_hold(4.0); }
+
+
 #ifdef SR_SDL3VK
 /* A PC that can't keep up with 60 fps here (vblanks keep arriving late) would slow the whole
  * game down, sound included: show the game's own 30 fps for a while, then try again (waiting
@@ -828,7 +849,7 @@ static int fi_adapt_drop(void) {
         const double now_s = (double)c.QuadPart / (double)s_freq.QuadPart;
         static int adapt = -1;                     /* SR_INTERP_ADAPT=0: never drop (tests) */
         if (adapt < 0) { const char *e = getenv("SR_INTERP_ADAPT"); adapt = !(e && e[0] == '0'); }
-        const float late = adapt ? sched_late_fraction() : 0.0f;
+        const float late = adapt && now_s >= s_adapt_grace ? sched_late_fraction() : 0.0f;
         if (!drop && late > 0.3f) {
             drop = 1; retry_at = now_s + hold;
             fprintf(stderr, "interp: falling behind (%.0f%% of vblanks late), 30 fps for %.0f s\n", late * 100.0f, hold);
@@ -853,24 +874,29 @@ static int hfr_adapt(int k, uint64_t nvb) {
     extern float sched_late_fraction(void);
     static int adapt = -1;
     int cap = s_hfr_cap;
-    static double cool_until = 0.0, calm_since = 0.0;
+    static double cool_until = 0.0, calm_since = 0.0, raised_at = -1e9;
     if (adapt < 0) { const char *e = getenv("SR_INTERP_ADAPT"); adapt = !(e && e[0] == '0'); }
     if (!adapt) return k;
-    LARGE_INTEGER c; QueryPerformanceCounter(&c);
-    const double now_s = (double)c.QuadPart / (double)s_freq.QuadPart;
+    const double now_s = adapt_now();
+    if (now_s < s_adapt_grace) { calm_since = 0.0; return k < cap ? k : cap; }
     const float late = sched_late_fraction();
     if (late > 0.25f && now_s >= cool_until && (cap > k ? k : cap) > 1) {
         cap = (cap > k ? k : cap) - 1;
         cool_until = now_s + 2.0;                  /* the late average needs ~1 s to settle */
+        if (now_s - raised_at < 20.0 && s_hfr_backoff < 3) s_hfr_backoff++;   /* that raise failed */
         fprintf(stderr, "hfr: falling behind (%.0f%% of vblanks late), %d frames per game frame (%.0f fps)\n",
                 late * 100.0f, cap, cap * 59.94 / (double)nvb);
     }
-    if (late >= 0.02f) calm_since = 0.0;
+    /* "calm": a few late vblanks (scene loading) are normal at any rate; only a steady share
+     * (the drop above) means the device can't keep up. Each failed raise doubles the wait. */
+    const double calm_need = 10.0 * (double)(1 << s_hfr_backoff);
+    if (late >= 0.08f) calm_since = 0.0;
     else if (calm_since == 0.0) calm_since = now_s;
-    else if (now_s - calm_since > 15.0 && cap < k) {
-        cap++; calm_since = now_s; cool_until = now_s + 2.0;
+    else if (now_s - calm_since > calm_need && cap < k) {
+        cap++; calm_since = now_s; cool_until = now_s + 2.0; raised_at = now_s;
         fprintf(stderr, "hfr: trying %d frames per game frame\n", cap);
     }
+    if (now_s - raised_at > 60.0 && s_hfr_backoff > 0 && cap >= k) s_hfr_backoff = 0;   /* full rate holds */
     s_hfr_cap = cap;
     return k < cap ? k : cap;
 }
@@ -1011,6 +1037,7 @@ void gui_present(uint32_t fbaddr, int fmt, uint32_t stride) {
             if (!menu_run_android(fbaddr, fmt, stride))
 #endif
             menu_run(fbaddr, fmt, stride);
+            adapt_hold(3.0);                            /* the menu's pause made vblanks late */
         }
         s_buttons = sdl3vk_buttons();
         sdl3vk_analog(&s_lx, &s_ly);

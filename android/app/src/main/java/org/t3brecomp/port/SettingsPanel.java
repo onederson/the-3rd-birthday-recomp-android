@@ -472,8 +472,12 @@ public class SettingsPanel extends FrameLayout {
         if (mV.optInt("gpu_modest") != 0)
             return L("Neste aparelho: 1x e 60 fps. Acima disso o jogo tende a ficar lento.",
                      "On this device: 1x and 60 fps. Above that the game tends to slow down.");
-        return L("Neste aparelho (recomendado): 144 fps até 2x · 120 fps até 3x · 60 fps até 4x. xBRZ 4x pesa ainda mais.",
-                 "On this device (recommended): 144 fps up to 2x · 120 fps up to 3x · 60 fps up to 4x. xBRZ 4x adds more.");
+        // measured on a Snapdragon 888 in the heaviest street scenes: every in-between frame is a
+        // full redraw at the chosen resolution, so the GPU cost grows with both settings
+        return L("Neste aparelho (recomendado): 144 fps em 1x · 90 a 120 fps em 2x (144 só em cenas leves) · 60 fps em 3x e 4x. "
+                 + "Se não aguentar, o jogo baixa sozinho e volta a subir quando der. Celular quente baixa mais. xBRZ 4x pesa ainda mais.",
+                 "On this device (recommended): 144 fps at 1x · 90 to 120 fps at 2x (144 only in light scenes) · 60 fps at 3x and 4x. "
+                 + "If it can't keep up, the game lowers it and raises it again when it can. A hot phone lowers it more. xBRZ 4x adds more.");
     }
 
     /** The rate actually reaching the screen when the menu opened, and whether the device held the choice. */

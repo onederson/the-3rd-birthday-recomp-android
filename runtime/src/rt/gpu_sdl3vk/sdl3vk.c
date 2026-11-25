@@ -826,6 +826,11 @@ static void toast_record(VkImage dst) {
     if (!s_fps_t0) s_fps_t0 = now;
     if (now - s_fps_t0 >= 1000) {
         s_fps_v = (int)((s_fps_shown * 1000 + 500) / (now - s_fps_t0));
+        {   /* frames queued faster than the display refreshes (catching up after a stall, MAILBOX
+             * replaces them) never reach the screen: don't count past the display's rate */
+            const int hz = (int)(sdl3vk_display_hz() + 0.5f);
+            if (hz > 0 && s_fps_v > hz) s_fps_v = hz;
+        }
         s_fps_gv = (int)((s_fps_game * 1000 + 500) / (now - s_fps_t0));
         s_fps_shown = s_fps_game = 0; s_fps_t0 = now;
     }
