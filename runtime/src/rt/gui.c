@@ -939,6 +939,15 @@ void gui_present(uint32_t fbaddr, int fmt, uint32_t stride) {
             return;
         }
         { static int once = 0; if (!once) { once = 1; display_refresh_apply(); } }
+#ifdef __ANDROID__
+        {   /* SR_CTRL "set <key> <value>": a settings change from the test channel */
+            extern char g_ctrl_set_k[32]; extern float g_ctrl_set_v; extern int g_ctrl_set_pending;
+            if (__atomic_load_n(&g_ctrl_set_pending, __ATOMIC_ACQUIRE)) {
+                int close = 0; settings_apply(g_ctrl_set_k, g_ctrl_set_v, &close);
+                __atomic_store_n(&g_ctrl_set_pending, 0, __ATOMIC_RELEASE);
+            }
+        }
+#endif
         { extern int g_ge_interp_on; g_ge_interp_on = gegpu_interp_enabled(); }
         s_hfr = gegpu_interp_enabled() && sdl3vk_target_hz() > 65.0f;
         if (s_hfr) {

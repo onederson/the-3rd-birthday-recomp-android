@@ -391,6 +391,38 @@ static VkFence  s_fences[CMD_RING];
 static int      s_inflight[CMD_RING];
 static int      s_ci = 0;
 
+/* SR_GPUTIME=1: GPU time per kind of work (timestamps around every command buffer), printed with
+ * the 5 s stats. Kinds: game passes, interpolation seed backup/restore, replays, HFR output
+ * copies, everything else (palette passes, copies, uploads). */
+enum { GT_PASS, GT_SEEDS, GT_REPLAY, GT_OUT, GT_OTHER, GT_N };
+static int s_gt_on = -1, s_gt_cat = GT_OTHER, s_gt_slot[CMD_RING];
+static VkQueryPool s_gt_pool;
+static double s_gt_ns[GT_N], s_gt_tick_ns = 1.0;
+static unsigned long s_gt_cnt[GT_N];
+static void gt_collect(int ci) {             /* the slot's previous command buffer has finished */
+    if (s_gt_slot[ci] < 0) return;
+    uint64_t r[4];
+    if (vkGetQueryPoolResults(s_dev, s_gt_pool, (uint32_t)ci * 2, 2, sizeof r, r, 2 * sizeof(uint64_t),
+                              VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) >= 0
+        && r[1] && r[3] && r[2] >= r[0]) {
+        s_gt_ns[s_gt_slot[ci]] += (double)(r[2] - r[0]) * s_gt_tick_ns;
+        s_gt_cnt[s_gt_slot[ci]]++;
+    }
+    s_gt_slot[ci] = -1;
+}
+static void gt_init(void) {
+    const char *e = getenv("SR_GPUTIME");
+    s_gt_on = e && e[0] == '1';
+    for (int i = 0; i < CMD_RING; i++) s_gt_slot[i] = -1;
+    if (!s_gt_on) return;
+    VkPhysicalDeviceProperties pp; vkGetPhysicalDeviceProperties(s_pdev, &pp);
+    s_gt_tick_ns = pp.limits.timestampPeriod;
+    VkQueryPoolCreateInfo qi = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
+    qi.queryType = VK_QUERY_TYPE_TIMESTAMP; qi.queryCount = CMD_RING * 2;
+    if (vkCreateQueryPool(s_dev, &qi, NULL, &s_gt_pool) != VK_SUCCESS) s_gt_on = 0;
+    else fprintf(stderr, "gegpu: GPU timestamps on (%.2f ns/tick)\n", s_gt_tick_ns);
+}
+
 static int cmd_begin(void) {
     s_cmd = s_cmds[s_ci];
     if (s_inflight[s_ci]) {
@@ -400,15 +432,25 @@ static int cmd_begin(void) {
         s_inflight[s_ci] = 0;
         s_t_wait += now_us() - t0; s_n_wait++;
     }
+    if (s_gt_on > 0) gt_collect(s_ci);
     vkResetCommandBuffer(s_cmd, 0);
     VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     VKC(vkBeginCommandBuffer(s_cmd, &bi));
+    if (s_gt_on > 0) {
+        vkCmdResetQueryPool(s_cmd, s_gt_pool, (uint32_t)s_ci * 2, 2);
+        vkCmdWriteTimestamp(s_cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s_gt_pool, (uint32_t)s_ci * 2);
+    }
     return 1;
 }
 
 /* Submit the command buffer begun by cmd_begin without waiting for it. */
 static int cmd_submit(void) {
+    if (s_gt_on > 0) {
+        vkCmdWriteTimestamp(s_cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s_gt_pool, (uint32_t)s_ci * 2 + 1);
+        s_gt_slot[s_ci] = s_gt_cat;
+    }
+    s_gt_cat = GT_OTHER;
     VKC(vkEndCommandBuffer(s_cmd));
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
     si.commandBufferCount = 1; si.pCommandBuffers = &s_cmd;
@@ -590,10 +632,108 @@ static void batches_reset(void) {
     for (int i = 0; i < s_tex_n; i++) s_tex[i].pending = 0;
 }
 
+static VkRenderPass s_rp_v[8];         /* bit 1: color not loaded, 2: depth not loaded, 4: depth not stored (pass_rp) */
+static unsigned long s_cnt_noload[3];
+static int s_full_area = -1;          /* SR_FULLAREA=1: whole-target render area (A/B) */
+/* The part of the target a pass's draws can touch (the union of their scissors). A tiled GPU
+ * (Adreno, Mali) loads and stores only the render area: a pass drawing into a small effect
+ * buffer, or a strip of the screen, no longer moves the whole target through memory -- at 4x a
+ * full target is 1920x1088 color + depth for every pass, the main cost there. */
+static VkRect2D batches_area(const Batch *b, uint32_t n) {
+    int32_t x0 = INT32_MAX, y0 = INT32_MAX, x1 = 0, y1 = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        if (b[i].sw <= 0 || b[i].sh <= 0) continue;
+        if (b[i].sx < x0) x0 = b[i].sx;
+        if (b[i].sy < y0) y0 = b[i].sy;
+        if (b[i].sx + b[i].sw > x1) x1 = b[i].sx + b[i].sw;
+        if (b[i].sy + b[i].sh > y1) y1 = b[i].sy + b[i].sh;
+    }
+    VkRect2D r = { { 0, 0 }, { SW, SH } };
+    if (x0 >= x1 || y0 >= y1) return r;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    int64_t X0 = (int64_t)x0 * s_sc, Y0 = (int64_t)y0 * s_sc, X1 = (int64_t)x1 * s_sc, Y1 = (int64_t)y1 * s_sc;
+    if (X1 > SW) X1 = SW;
+    if (Y1 > SH) Y1 = SH;
+    if (X0 >= X1 || Y0 >= Y1) return r;
+    r.offset.x = (int32_t)X0; r.offset.y = (int32_t)Y0;
+    r.extent.width = (uint32_t)(X1 - X0); r.extent.height = (uint32_t)(Y1 - Y0);
+    return r;
+}
+
+/* Load/store ops for a pass. When the pass starts with clears (GE clear mode sprites, often a
+ * screen cleared in strips) that together cover the whole render area and write all of
+ * color+alpha (or depth), the old content is never seen: the tiled GPU need not read it from
+ * memory first. `keep_depth` 0 (only known for replays, where the whole frame is recorded): no
+ * later pass reads this depth, so it need not be written back either. Load/store ops don't
+ * affect render pass compatibility: the same pipelines and framebuffers work with all of them. */
+static uint8_t s_cov[FB_H][512];
+static VkRenderPass pass_rp(const Batch *b, uint32_t n, VkRect2D a, int keep_depth) {
+    if (!n || s_full_area || !s_rp_v[7]) return s_rp;
+    const Batch *c = &b[0];
+    {   /* SR_CTRL "drawlog": how the first draw of each pass of that frame looks */
+        extern volatile int g_drawlog_on;
+        if (g_drawlog_on)
+            fprintf(stderr, "PASSDBG n %u area %d,%d %ux%u | b0 flags %x count %u cmask %x zw %d zt %d blend %d sc %d,%d %dx%d\n",
+                    n, a.offset.x, a.offset.y, a.extent.width, a.extent.height, (unsigned)c->pc.cfg[0] >> 8, c->count,
+                    c->key.cmask, c->key.zwrite, c->key.ztest, c->key.blend_on, c->sx, c->sy, c->sw, c->sh);
+    }
+    int v = keep_depth ? 0 : 4;
+    if (((uint32_t)c->pc.cfg[0] >> 8) & F_CLEAR) {
+        /* PSP pixels the leading clears cover (each sprite: 6 vertices forming a rectangle) */
+        const int ax0 = a.offset.x / s_sc, ay0 = a.offset.y / s_sc;
+        const int ax1 = (a.offset.x + (int)a.extent.width + s_sc - 1) / s_sc;
+        const int ay1 = (a.offset.y + (int)a.extent.height + s_sc - 1) / s_sc;
+        if (ax1 <= 512 && ay1 <= FB_H) {
+            for (int y = ay0; y < ay1; y++) memset(&s_cov[y][ax0], 0, (size_t)(ax1 - ax0));
+            for (uint32_t i = 0; i < n; i++) {
+                const Batch *d = &b[i];
+                if (!(((uint32_t)d->pc.cfg[0] >> 8) & F_CLEAR) || d->key.cmask != c->key.cmask ||
+                    d->key.zwrite != c->key.zwrite || d->count % 6) break;
+                for (uint32_t g = 0; g < d->count; g += 6) {
+                    const GpuVert *q = &s_vmap[d->first + g];
+                    float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f, ar = 0.0f;
+                    for (int t = 0; t < 2; t++) {
+                        const GpuVert *w = q + t * 3;
+                        ar += fabsf((w[1].x - w[0].x) * (w[2].y - w[0].y) - (w[2].x - w[0].x) * (w[1].y - w[0].y)) * 0.5f;
+                        for (int k = 0; k < 3; k++) {
+                            if (w[k].x < x0) x0 = w[k].x;
+                            if (w[k].x > x1) x1 = w[k].x;
+                            if (w[k].y < y0) y0 = w[k].y;
+                            if (w[k].y > y1) y1 = w[k].y;
+                        }
+                    }
+                    const float bb = (x1 - x0) * (y1 - y0);
+                    if (bb <= 0.0f || fabsf(ar - bb) > bb * 0.002f) continue;   /* not a solid rectangle */
+                    int cx0 = (int)ceilf(x0 > (float)d->sx ? x0 : (float)d->sx);
+                    int cy0 = (int)ceilf(y0 > (float)d->sy ? y0 : (float)d->sy);
+                    int cx1 = (int)floorf(x1 < (float)(d->sx + d->sw) ? x1 : (float)(d->sx + d->sw));
+                    int cy1 = (int)floorf(y1 < (float)(d->sy + d->sh) ? y1 : (float)(d->sy + d->sh));
+                    if (cx0 < ax0) cx0 = ax0;
+                    if (cy0 < ay0) cy0 = ay0;
+                    if (cx1 > ax1) cx1 = ax1;
+                    if (cy1 > ay1) cy1 = ay1;
+                    for (int y = cy0; y < cy1; y++) if (cx1 > cx0) memset(&s_cov[y][cx0], 1, (size_t)(cx1 - cx0));
+                }
+            }
+            int full = 1;
+            for (int y = ay0; y < ay1 && full; y++)
+                for (int x = ax0; x < ax1; x++) if (!s_cov[y][x]) { full = 0; break; }
+            if (full) {
+                if (c->key.cmask == 0xF) { v |= 1; s_cnt_noload[0]++; }
+                if (c->key.zwrite) { v |= 2; s_cnt_noload[1]++; }
+            }
+        }
+    }
+    if (v & 4) s_cnt_noload[2]++;
+    return s_rp_v[v];
+}
+
 /* Render all pending batches into s_cur. Leaves the color image SHADER_READ_ONLY. */
 static int submit_pending(void) {
     if (!s_nbatch || !s_cur) { if (s_nbatch == 0) batches_reset(); return 1; }
     Target *t = s_cur;
+    s_gt_cat = GT_PASS;
     if (!cmd_begin()) { batches_reset(); return 0; }
     /* interpolation: before this frame first draws into the target, keep its image as it was
      * (the replay must start from the same content the real frame started from: trails and
@@ -606,8 +746,9 @@ static int submit_pending(void) {
               VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
 
     VkRenderPassBeginInfo rbi = { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
-    rbi.renderPass = s_rp; rbi.framebuffer = t->fb;
-    rbi.renderArea.extent.width = SW; rbi.renderArea.extent.height = SH;
+    rbi.framebuffer = t->fb;
+    rbi.renderArea = s_full_area ? (VkRect2D){ { 0, 0 }, { SW, SH } } : batches_area(s_batch, s_nbatch);
+    rbi.renderPass = pass_rp(s_batch, s_nbatch, rbi.renderArea, 1);
     pass_barrier(s_cmd);
     vkCmdBeginRenderPass(s_cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
 
@@ -682,6 +823,18 @@ static void stats_tick(void) {
     fprintf(stderr, "GEGPU time (5 s): gpu waits %lu = %.0f ms, tex decode %.0f ms, readback %.0f ms, upload %.0f ms\n",
             s_n_wait, s_t_wait / 1000.0, s_t_texdec / 1000.0, s_t_readback / 1000.0, s_t_upload / 1000.0);
     s_n_wait = 0; s_t_wait = s_t_texdec = s_t_readback = s_t_upload = 0;
+    if (getenv("SR_GPUTIME")) {
+        fprintf(stderr, "GEGPU passes (5 s): color not loaded %lu, depth not loaded %lu, depth not stored %lu\n", s_cnt_noload[0], s_cnt_noload[1], s_cnt_noload[2]);
+        memset(s_cnt_noload, 0, sizeof s_cnt_noload);
+    }
+    if (s_gt_on > 0) {
+        double tot = 0; for (int i = 0; i < GT_N; i++) tot += s_gt_ns[i];
+        fprintf(stderr, "GEGPU gpu time (5 s): total %.0f ms | passes %.0f ms (%lu) | seeds %.0f (%lu) | replays %.0f (%lu) | out copies %.0f (%lu) | other %.0f (%lu)\n",
+                tot / 1e6, s_gt_ns[GT_PASS] / 1e6, s_gt_cnt[GT_PASS], s_gt_ns[GT_SEEDS] / 1e6, s_gt_cnt[GT_SEEDS],
+                s_gt_ns[GT_REPLAY] / 1e6, s_gt_cnt[GT_REPLAY], s_gt_ns[GT_OUT] / 1e6, s_gt_cnt[GT_OUT],
+                s_gt_ns[GT_OTHER] / 1e6, s_gt_cnt[GT_OTHER]);
+        memset(s_gt_ns, 0, sizeof s_gt_ns); memset(s_gt_cnt, 0, sizeof s_gt_cnt);
+    }
     if (s_fi_stat[0][0] + s_fi_stat[0][1] + s_fi_stat[0][2] + s_fi_stat[1][0] + s_fi_stat[1][1] + s_fi_stat[1][2]) {
         fprintf(stderr, "GEGPU interp draws (5 s): rigid matched %lu camera %lu as-is %lu | skinned matched %lu camera %lu as-is %lu\n",
                 s_fi_stat[0][0], s_fi_stat[0][1], s_fi_stat[0][2], s_fi_stat[1][0], s_fi_stat[1][1], s_fi_stat[1][2]);
@@ -2283,6 +2436,20 @@ static int fi_seed(int ti) {
     return 1;
 }
 
+/* Replays: does a later pass of the recorded frame use this pass's depth buffer? If not, the
+ * pass need not write its depth back to memory (the next real frame clears depth first, and
+ * the replays already leave the real depth buffer holding replayed content). */
+static int fi_depth_later(int o) {
+    const DepthEnt *dz = s_tgts[s_fi_ops[o].tgt].dep;
+    for (int p = o + 1; p < s_fi_nops; p++) {
+        const FiOp *q = &s_fi_ops[p];
+        if (q->type != FI_OP_RENDER || s_tgts[q->tgt].dep != dz) continue;
+        for (uint32_t k = 0; k < q->nb; k++)
+            if (s_fi_b[q->b0 + k].key.ztest || s_fi_b[q->b0 + k].key.zwrite) return 1;
+    }
+    return 0;
+}
+
 /* Replay the frame just finished into shadow targets, every 3D draw moved to time t between the
  * previous frame (0) and this one (1). Returns the shadow slot holding `disp`, or -1. */
 static int fi_replay(Target *disp, float t) {
@@ -2360,6 +2527,7 @@ static int fi_replay(Target *disp, float t) {
         VKC(vkWaitForFences(s_dev, 1, &s_fences[s_fivs_ci[slot]], VK_TRUE, UINT64_MAX));
     memcpy(s_fivs_map + (size_t)slot * (FI_MAX_DRAWS + 1) + 1, s_fi_vs, (size_t)cur->nd * sizeof(PushVS));
     const VkDeviceSize vs_off = (VkDeviceSize)slot * (FI_MAX_DRAWS + 1) * sizeof(PushVS);
+    s_gt_cat = GT_REPLAY;
     if (!cmd_begin()) return -1;
     s_fivs_ci[slot] = s_ci;
     VkDeviceSize zero = 0;
@@ -2387,8 +2555,9 @@ static int fi_replay(Target *disp, float t) {
         to_layout(s_cmd, rt->dep->img, VK_IMAGE_ASPECT_DEPTH_BIT, &rt->dep->layout,
                   VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
         VkRenderPassBeginInfo rbi = { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
-        rbi.renderPass = s_rp; rbi.framebuffer = sh->fb;
-        rbi.renderArea.extent.width = SW; rbi.renderArea.extent.height = SH;
+        rbi.framebuffer = sh->fb;
+        rbi.renderArea = s_full_area ? (VkRect2D){ { 0, 0 }, { SW, SH } } : batches_area(&s_fi_b[op->b0], op->nb);
+        rbi.renderPass = pass_rp(&s_fi_b[op->b0], op->nb, rbi.renderArea, fi_depth_later(o));
         pass_barrier(s_cmd);
     vkCmdBeginRenderPass(s_cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
         VkViewport vp = { 0, 0, (float)SW, (float)SH, 0.0f, 1.0f };
@@ -2531,6 +2700,7 @@ static void img_copy(VkImage src, VkImageLayout *sl, VkImageLayout s_after,
 }
 /* seeds <-> backups for every shadow seeded this frame (dir 0: save, 1: restore) */
 static int fi_seeds(int dir) {
+    s_gt_cat = GT_SEEDS;
     if (!cmd_begin()) return 0;
     for (int i = 0; i < MAX_TGT; i++) {
         if (!s_fi_seeded[i] || !s_shadow[i].img) continue;
@@ -2551,6 +2721,7 @@ static int fi_seeds(int dir) {
 static void *hfr_out(int set, int n, VkImage src, VkImageLayout *sl, VkImageLayout s_after) {
     PlainImg *o = &s_hfr[set & 1][n];
     const int w = DRAW_W * s_sc, h = FB_H * s_sc;
+    s_gt_cat = GT_OUT;
     if (!plain_get(o, w, h) || !cmd_begin()) return NULL;
     img_copy(src, sl, s_after, o->img, &o->layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, w, h);
     cmd_submit();
@@ -2697,6 +2868,7 @@ static const GeGpuHooks k_hooks = {
 };
 
 int gegpu_init(void) {
+    { const char *e = getenv("SR_FULLAREA"); s_full_area = e && e[0] == '1'; }
     Sdl3VkInfo vi;
     if (!sdl3vk_get_vk(&vi)) { fprintf(stderr, "gegpu: sdl3vk not initialized\n"); return 0; }
     s_pdev  = (VkPhysicalDevice)vi.physical;
@@ -2718,6 +2890,7 @@ int gegpu_init(void) {
     VKC(vkAllocateCommandBuffers(s_dev, &cbi, s_cmds));
     VkFenceCreateInfo fci = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
     for (int i = 0; i < CMD_RING; i++) VKC(vkCreateFence(s_dev, &fci, NULL, &s_fences[i]));
+    gt_init();
     s_cmd = s_cmds[0];
 
     /* render pass: LOAD/STORE both attachments; color ends SHADER_READ_ONLY so finished
@@ -2744,6 +2917,16 @@ int gegpu_init(void) {
     rpc.attachmentCount = 2; rpc.pAttachments = at;
     rpc.subpassCount = 1; rpc.pSubpasses = &sub;
     VKC(vkCreateRenderPass(s_dev, &rpc, NULL, &s_rp));
+    s_rp_v[0] = s_rp;
+    for (int v = 1; v < 8; v++) {
+        VkAttachmentDescription av[2] = { at[0], at[1] };
+        if (v & 1) { av[0].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; av[0].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED; }
+        if (v & 2) { av[1].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; av[1].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED; }
+        if (v & 4) av[1].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        rpc.pAttachments = av;
+        if (vkCreateRenderPass(s_dev, &rpc, NULL, &s_rp_v[v]) != VK_SUCCESS) { s_rp_v[7] = VK_NULL_HANDLE; break; }
+    }
+    rpc.pAttachments = at;
 
     if (!make_buffer(MAX_VERTS * sizeof(GpuVert), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
                      &s_vbuf, &s_vbuf_m, (void **)&s_vmap)) return 0;

@@ -61,6 +61,7 @@ typedef int SOCKET;
 #if defined(_WIN32) || defined(__ANDROID__)
 static void reply(SOCKET c, const char *s) { send(c, s, (int)strlen(s), 0); }
 
+char g_ctrl_set_k[32]; float g_ctrl_set_v; int g_ctrl_set_pending;   /* "set" command (gui.c) */
 static void handle(SOCKET c, char *line) {
     char cmd[16] = {0}, arg[300] = {0};
     unsigned long a = 0, b = 0, f = 0;
@@ -104,6 +105,9 @@ static void handle(SOCKET c, char *line) {
         extern void sdl3vk_vpad_axis(int, int); sdl3vk_vpad_axis((int)a, (int)(long)b); reply(c, "ok\n");
     } else if (!strcmp(cmd, "drawlog")) {   /* log every draw of the next whole frame (ge.c DRAW lines) */
         extern volatile int g_drawlog_on; g_drawlog_on = 2; reply(c, "ok\n");
+    } else if (!strcmp(cmd, "set") && sscanf(line, "%*s %31s %f", g_ctrl_set_k, &g_ctrl_set_v) == 2) {
+        /* test: a settings-panel change ("set res 4", "set fps 144"), applied on the game thread */
+        __atomic_store_n(&g_ctrl_set_pending, 1, __ATOMIC_RELEASE); reply(c, "ok\n");
     } else if (!strcmp(cmd, "vcount")) {
         snprintf(out, sizeof out, "ok %lld\n", (long long)s_vbl);
         reply(c, out);

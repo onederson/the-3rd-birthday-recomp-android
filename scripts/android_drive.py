@@ -68,7 +68,7 @@ def wait_title(serial, timeout=60):
     return False
 
 
-def route_new(c, serial="192.168.3.51:5555"):
+def route_new(c, serial="192.168.3.58:5555"):
     """Title -> new game -> gameplay. Cutscenes skipped with start / cross.
     Timing alone was flaky (start pressed during the logos, the menu cursor then sat on Load
     Game): wait for the title, press start, the menu opens on Load Game, up = New Game."""
@@ -99,7 +99,7 @@ def walk(c, secs):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--serial", default="192.168.3.51:5555")
+    ap.add_argument("--serial", default="192.168.3.58:5555")
     ap.add_argument("--secs", type=int, default=30)
     ap.add_argument("--port", type=int, default=7777)
     ap.add_argument("--route", default="new")
