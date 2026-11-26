@@ -8,6 +8,11 @@ NDK="${ANDROID_NDK:-$SDK/ndk/30.0.16248370}"
 TC="$NDK/toolchains/llvm/prebuilt/windows-x86_64"
 CC="$TC/bin/clang.exe"
 INC=build/android_inc
+# build/ is not in git: in a worktree use the main checkout's copy
+MAIN="${T3B_MAIN:-/c/Users/Vendel/Desktop/Projetos/13birthdy/port}"
+GEN=build/ULUS10567
+[ -d "$GEN" ] || GEN="$MAIN/build/ULUS10567"
+[ -d "$INC/SDL3" ] || [ ! -d "$MAIN/$INC/SDL3" ] || INC="$MAIN/$INC"
 if [ ! -d "$INC/SDL3" ]; then mkdir -p "$INC"; cp -r /c/Users/Vendel/tools/msys64/ucrt64/include/SDL3 "$INC/"; fi
 if [ ! -f "$INC/xxhash.h" ]; then cp /c/Users/Vendel/tools/msys64/ucrt64/include/xxhash.h "$INC/"; fi
 RT=runtime/src/rt
@@ -23,7 +28,7 @@ fail=0
 for f in "${FILES[@]}"; do
   [ -f "$f" ] || { echo "MISSING $f"; fail=1; continue; }
   out=$("$CC" --target=aarch64-linux-android29 -fsyntax-only -std=gnu11 -DSR_SDL3VK -D_GNU_SOURCE \
-        -I"$RT" -I"$RT/platform" -I"$INC" -I build/ULUS10567 -w -Werror=implicit-function-declaration \
+        -I"$RT" -I"$RT/platform" -I"$INC" -I "$GEN" -w -Werror=implicit-function-declaration \
         -Werror=int-conversion -Werror=incompatible-pointer-types "$f" 2>&1)
   if [ $? -ne 0 ]; then echo "FAIL $f"; echo "$out" | grep -E 'error' | head -15; fail=1; else echo "ok   $f"; fi
 done
