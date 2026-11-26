@@ -497,7 +497,8 @@ public final class Analyze {
         if (parent != null) {
             Files.createDirectories(parent);
         }
-        Files.writeString(outPath, toToml(model), StandardCharsets.US_ASCII);
+        // Files.writeString needs Android 13 (API 33); the app runs from Android 10 (API 29)
+        Files.write(outPath, toToml(model).getBytes(StandardCharsets.US_ASCII));
     }
 
     public static Model loadToml(Path path) throws IOException {
