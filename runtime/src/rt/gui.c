@@ -713,6 +713,11 @@ static void settings_apply(const char *k, float v, int *close) {
     else if (!strcmp(k, "skipintro")) sdl3vk_cfg_set("skip_intro", iv != 0);
     else if (!strcmp(k, "prompts")) { sdl3vk_cfg_set("button_prompts", iv != 0); gegpu_set_prompts(iv != 0); }
     else if (!strcmp(k, "update")) sdl3vk_cfg_set("update_check", iv != 0);
+    else if (!strcmp(k, "textsize")) {
+        int pct = (int)(v * 100.0f + 0.5f);
+        if (pct < 50) pct = 50; else if (pct > 300) pct = 300;
+        sdl3vk_cfg_set("text_scale", pct);
+    }
     else if (!strcmp(k, "bumpers") || !strcmp(k, "deadzone_l") || !strcmp(k, "deadzone_r")) sdl3vk_input_set(k, v);
     else if (!strcmp(k, "bind_reset")) sdl3vk_bind_reset();
     else if (!strcmp(k, "cheats_off")) sr_cheats_all_off();

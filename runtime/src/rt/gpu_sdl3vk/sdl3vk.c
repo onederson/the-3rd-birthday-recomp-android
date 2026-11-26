@@ -840,6 +840,19 @@ int  sdl3vk_glow(void) {
     return s_glow;
 }
 void sdl3vk_set_glow(int on) { s_glow = on; sdl3vk_cfg_set("glow", on); }
+static int s_text_scale = -1;
+static int text_scale_pct(void) {
+    if (s_text_scale < 0) {
+#ifdef __ANDROID__
+        s_text_scale = sdl3vk_cfg_get("text_scale", 125);
+#else
+        s_text_scale = sdl3vk_cfg_get("text_scale", 100);
+#endif
+        if (s_text_scale < 50) s_text_scale = 50;
+        if (s_text_scale > 300) s_text_scale = 300;
+    }
+    return s_text_scale;
+}
 
 /* Record the toast and the FPS counter onto a swapchain image in TRANSFER_DST layout. */
 static void toast_record(VkImage dst) {
@@ -857,14 +870,19 @@ static void toast_record(VkImage dst) {
         s_fps_gv = (int)((s_fps_game * 1000 + 500) / (now - s_fps_t0));
         s_fps_shown = s_fps_game = 0; s_fps_t0 = now;
     }
+    const int ts = text_scale_pct();
     if (sdl3vk_show_fps() && s_fps_v) {
         snprintf(s_fps.msg, sizeof(s_fps.msg), "%d FPS   (game %d)", s_fps_v, s_fps_gv);
-        int px = dh / 40; if (px < 12) px = 12; if (px > 40) px = 40;
+        int px = (dh * ts) / 4000;
+        const int max_px = (40 * ts) / 100;
+        if (px < 12) px = 12; if (px > max_px) px = max_px;
         if (label_render(&s_fps, px, 0) && s_fps.w + px < dw && s_fps.h + px < dh)
             label_copy(&s_fps, dst, px / 2, px / 2);
     }
     if (!s_toast.msg[0] || now >= s_toast_until) return;
-    int px = dh / 28; if (px < 14) px = 14; if (px > 64) px = 64;
+    int px = (dh * ts) / 2800;
+    const int max_px = (64 * ts) / 100;
+    if (px < 14) px = 14; if (px > max_px) px = max_px;
     if (!label_render(&s_toast, px, 1)) return;
     int margin = px;
     if (s_toast.w + margin > dw || s_toast.h + margin > dh) return;
@@ -1041,11 +1059,13 @@ static void menu_record(VkImage dst) {
     /* Text size from the window height, but small enough that every line fits: the panel is
      * about (1.6 * lines + 3) text heights tall, and a panel taller than the window is not
      * drawn at all (the 20-line settings menu vanished at any resolution: issue #6). */
-    int px = dh / 30;
+    const int ts = text_scale_pct();
+    int px = (dh * ts) / 3000;
     const int room = dh < MENU_MAX_H ? dh : MENU_MAX_H;   /* the panel buffer's height limit too */
     const int fit = (int)((float)room * 0.92f / (1.6f * (float)s_menu_n + 3.0f));
     if (px > fit) px = fit;
-    if (px < 9) px = 9; if (px > 48) px = 48;
+    const int max_px = (48 * ts) / 100;
+    if (px < 9) px = 9; if (px > max_px) px = max_px;
     if (!menu_render(px)) return;
     while ((s_menu_w > dw || s_menu_h > dh) && px > 9) { px--; s_menu_dirty = 1; if (!menu_render(px)) return; }
     if (s_menu_w > dw || s_menu_h > dh) return;
@@ -1301,7 +1321,7 @@ static void shot_save(void) {
  *   render_scale=0   (0 = match the display: the smallest scale that covers its height)
  * A missing graphics.cfg is written with the default so it can be edited. */
 /* graphics.cfg: "key=integer" lines. */
-#define GCFG_MAX 16
+#define GCFG_MAX 32
 static int gcfg_load(char keys[GCFG_MAX][40], int *vals) {
     int n = 0;
     FILE *f = fopen("graphics.cfg", "r");
@@ -1323,6 +1343,7 @@ int sdl3vk_cfg_get(const char *key, int def) {
 }
 
 void sdl3vk_cfg_set(const char *key, int v) {
+    if (!strcmp(key, "text_scale")) { s_text_scale = -1; s_menu_dirty = 1; }
     char keys[GCFG_MAX][40]; int vals[GCFG_MAX];
     int n = gcfg_load(keys, vals), i;
     for (i = 0; i < n; i++) if (!strcmp(keys[i], key)) break;

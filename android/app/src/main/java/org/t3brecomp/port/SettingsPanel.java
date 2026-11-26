@@ -48,9 +48,11 @@ public class SettingsPanel extends FrameLayout {
         int  touchMode();                 // 0 auto, 1 always, 2 never
         float touchOpacity();             // 0.2 .. 1
         float touchSize();                // 0.7 .. 1.5
+        float textScale();                // 1.0, 1.25, 1.5
         void setTouchMode(int m);
         void setTouchOpacity(float a);
         void setTouchSize(float s);
+        void setTextScale(float s);
         int[] refreshRates();             // the display's rates (Hz, rounded, ascending)
     }
 
@@ -140,7 +142,9 @@ public class SettingsPanel extends FrameLayout {
         mNav.setOrientation(LinearLayout.VERTICAL);
         mNav.setPadding(dp(8), dp(10), dp(8), dp(10));
         navScroll.addView(mNav);
-        body.addView(navScroll, new LinearLayout.LayoutParams(dp(176), ViewGroup.LayoutParams.MATCH_PARENT));
+        float ts = mHost.textScale();
+        body.addView(navScroll, new LinearLayout.LayoutParams(
+                dp(176 * (1f + 0.3f * Math.max(0f, ts - 1f))), ViewGroup.LayoutParams.MATCH_PARENT));
         body.addView(line(), new LinearLayout.LayoutParams(dp(1), ViewGroup.LayoutParams.MATCH_PARENT));
 
         mScroll = new ScrollView(getContext());
@@ -173,14 +177,31 @@ public class SettingsPanel extends FrameLayout {
         } catch (Exception e) {
             mState = new JSONObject(); mV = new JSONObject();
         }
-        String upd = mState.optString("upd", "");
-        mSubtitle.setText(L("Jogo pausado", "Game paused") + "  ·  v" + mState.optString("ver", "?")
-                + (upd.isEmpty() ? "" : "  ·  " + L("atualização disponível: ", "update available: ") + upd));
+        updateSubtitle();
         mCapture = null;
         mCol = 1; mSel = 0;
         selectTab(mTab);
         setVisibility(VISIBLE);
         requestFocus();
+    }
+
+    private void updateSubtitle() {
+        String upd = mState.optString("upd", "");
+        mSubtitle.setText(L("Jogo pausado", "Game paused") + "  ·  v" + mState.optString("ver", "?")
+                + (upd.isEmpty() ? "" : "  ·  " + L("atualização disponível: ", "update available: ") + upd));
+    }
+
+    private void rebuild() {
+        int savedTab = mTab, savedCol = mCol, savedSel = mSel;
+        int scrollY = mScroll != null ? mScroll.getScrollY() : 0;
+        removeAllViews();
+        mTabViews.clear();
+        build();
+        updateSubtitle();
+        mCol = savedCol;
+        mSel = savedSel;
+        selectTab(savedTab);
+        if (scrollY > 0) mScroll.post(() -> mScroll.scrollTo(0, scrollY));
     }
 
     public boolean isOpen() { return getVisibility() == VISIBLE; }
@@ -373,6 +394,16 @@ public class SettingsPanel extends FrameLayout {
         choice("prompts", L("Ícones de botões", "Button prompts"), null,
                new String[]{ L("PSP (original)", "PSP (original)"), "Xbox" }, null);
         toggle("update", L("Procurar atualizações ao iniciar", "Check for updates at start"), null);
+        float ts = mHost.textScale();
+        int curScale = ts < 1.125f ? 0 : ts > 1.375f ? 2 : 1;
+        localChoice(L("Tamanho do texto", "Text size"), null,
+                new String[]{ L("Pequeno", "Small"), L("Médio", "Medium"), L("Grande", "Large") },
+                curScale, i -> {
+                    float s = i == 0 ? 1.0f : i == 2 ? 1.5f : 1.25f;
+                    mHost.setTextScale(s);
+                    nativeSet("textsize", s);
+                    rebuild();
+                });
         section(L("Ações", "Actions"));
         action(L("Salvar captura de tela", "Save a screenshot"), false, () -> {
             nativeSet("shot", 0);
@@ -412,7 +443,7 @@ public class SettingsPanel extends FrameLayout {
         LinearLayout r = new LinearLayout(getContext());
         r.setOrientation(LinearLayout.VERTICAL);
         r.setPadding(dp(14), dp(10), dp(14), dp(10));
-        r.setMinimumHeight(dp(52));
+        r.setMinimumHeight(dp(52 * mHost.textScale()));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.topMargin = dp(2);
         mContent.addView(r, lp);
@@ -500,7 +531,8 @@ public class SettingsPanel extends FrameLayout {
         TextView[] d = new TextView[1];
         titled(row, title, desc == null ? null : desc.get(), null, d);
         Segmented seg = new Segmented(labels);
-        LinearLayout.LayoutParams sp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(36));
+        LinearLayout.LayoutParams sp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(36 * mHost.textScale()));
         sp.topMargin = dp(8);
         row.addView(seg, sp);
         final int[] vals = values != null ? values : seq(labels.length);
@@ -522,7 +554,8 @@ public class SettingsPanel extends FrameLayout {
         LinearLayout row = rowBox();
         titled(row, title, desc, null, null);
         Segmented seg = new Segmented(labels);
-        LinearLayout.LayoutParams sp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(36));
+        LinearLayout.LayoutParams sp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(36 * mHost.textScale()));
         sp.topMargin = dp(8);
         row.addView(seg, sp);
         final int[] val = { cur };
@@ -532,7 +565,7 @@ public class SettingsPanel extends FrameLayout {
             void activate() { pick((val[0] + 1) % labels.length); }
             boolean adjust(int dir) { int i = val[0] + dir; if (i >= 0 && i < labels.length) pick(i); return true; }
         };
-        seg.listener = i -> { touchMode(); val[0] = i; sink.set(i); it.refresh(); select(it); };
+        seg.listener = i -> { touchMode(); val[0] = i; select(it); sink.set(i); it.refresh(); };
         add(it, row);
     }
 
@@ -650,7 +683,7 @@ public class SettingsPanel extends FrameLayout {
         it.b = b;
         it.chip = text("", 14, C_TEXT, true);
         it.chip.setGravity(Gravity.CENTER);
-        it.chip.setMinWidth(dp(120));
+        it.chip.setMinWidth(dp(120 * mHost.textScale()));
         it.chip.setPadding(dp(12), dp(7), dp(12), dp(7));
         it.chip.setOnClickListener(v -> { touchMode(); select(it); it.activate(); });
         TextView clear = text("✕", 15, C_SUB, true);
@@ -878,7 +911,7 @@ public class SettingsPanel extends FrameLayout {
     private TextView text(String s, float sp, int color, boolean bold) {
         TextView t = new TextView(getContext());
         t.setText(s);
-        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp * mHost.textScale());
         t.setTextColor(color);
         t.setTypeface(Typeface.create(bold ? "sans-serif-medium" : "sans-serif", Typeface.NORMAL));
         t.setIncludeFontPadding(true);

@@ -194,9 +194,11 @@ public class GameActivity extends SDLActivity implements SettingsPanel.Host {
     @Override public int touchMode() { return mPrefs.getInt("touch_mode", 0); }
     @Override public float touchOpacity() { return mPrefs.getFloat("touch_opacity", 1.0f); }
     @Override public float touchSize() { return mPrefs.getFloat("touch_size", 1.0f); }
+    @Override public float textScale() { return mPrefs.getFloat("text_scale", 1.25f); }
     @Override public void setTouchMode(int m) { mPrefs.edit().putInt("touch_mode", m).apply(); applyTouchPrefs(); }
     @Override public void setTouchOpacity(float a) { mPrefs.edit().putFloat("touch_opacity", a).apply(); applyTouchPrefs(); }
     @Override public void setTouchSize(float s) { mPrefs.edit().putFloat("touch_size", s).apply(); applyTouchPrefs(); }
+    @Override public void setTextScale(float s) { mPrefs.edit().putFloat("text_scale", s).apply(); }
 
     private void applyTouchPrefs() {
         if (mTouchControls == null) return;
