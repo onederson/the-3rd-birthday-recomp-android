@@ -92,6 +92,14 @@ static void handle(SOCKET c, char *line) {
         FILE *fo = fopen(arg, "wb");
         if (fo) { for (unsigned long i = 0; i < b; i += 4) { uint32_t w = MEM_R32((uint32_t)(a + i)); fwrite(&w, 4, 1, fo); } fclose(fo); }
         reply(c, fo ? "ok\n" : "err open\n");
+    } else if (!strcmp(cmd, "osk")) {   /* test: open the host text input ("osk"), reply with the text */
+        extern int sr_osk_input(const wchar_t *, const wchar_t *, wchar_t *, int);
+        wchar_t res[64] = {0};
+        int ok = sr_osk_input(L"Teste", L"Aya", res, 16);
+        int n = snprintf(out, sizeof out, "ok %d ", ok);
+        for (int i = 0; res[i] && n < (int)sizeof out - 8; i++) n += snprintf(out + n, sizeof out - n, "%04x ", (unsigned)res[i]);
+        snprintf(out + n, sizeof out - n, "\n");
+        reply(c, out);
     } else if (!strcmp(cmd, "mouse")) {   /* test: mouse camera motion "mouse <dx> <dy>" (pixels) */
         float dx = 0, dy = 0; sscanf(line, "%*s %f %f", &dx, &dy);
         extern void sdl3vk_mouse_test(float dx, float dy); sdl3vk_mouse_test(dx, dy); reply(c, "ok\n");
