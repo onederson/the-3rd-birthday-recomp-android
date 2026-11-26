@@ -20,10 +20,12 @@ layout(location = 0, index = 1) out vec4 o_blend;
 
 layout(set = 0, binding = 0) uniform sampler2D u_tex;
 
-/* Specialization (ge_gpu.c PipeKey.full): 0 builds the pipeline without the render-target
- * palette and low-res read paths (flags 512/2048), which only a few draws use. The driver drops
- * that code, so ordinary draws run a smaller shader (fewer registers, more pixels in flight). */
-layout(constant_id = 0) const int SPEC_FULL = 1;
+/* Specialization (ge_gpu.c PipeKey.spec/tfunc): each pipeline is built for the exact flags its
+ * draws use (bit 4096: alpha test on) and its texture function. Every test of a flag outside
+ * SPEC folds to false and the driver drops that code: ordinary draws run a much smaller shader
+ * (fewer registers, more pixels in flight). The defaults are the full shader. */
+layout(constant_id = 0) const int SPEC = 0xFFFF;
+layout(constant_id = 1) const int SPEC_TFUNC = -1;   /* -1: texture function from the push constants */
 
 /* flags bits (pc.cfg.x >> 8): 1 textured, 2 texfunc-RGBA, 4 color-double, 8 fog,
  * 16 persp (apply minz/maxz), 32 clear mode, 64 nearest-filter (+0.5 texel shift),
@@ -119,7 +121,7 @@ vec4 depal_sample(vec2 uv, bool lowres) {
 }
 
 void main() {
-    int flags = pc.cfg.x >> 8;
+    int flags = (pc.cfg.x >> 8) & SPEC;
 
     /* PSP depth-range test: discard transform-mode pixels outside [minz,maxz]. */
     if ((flags & 16) != 0) {
@@ -141,9 +143,9 @@ void main() {
             vec2 uv = v_uv / rw;
             uv += pc.texsize.zw;
             vec4 t;
-            if (SPEC_FULL != 0 && (flags & 2048) != 0 && (flags & 512) != 0) {
+            if ((flags & 2048) != 0 && (flags & 512) != 0) {
                 t = depal_sample(uv, true) * 255.0;
-            } else if (SPEC_FULL != 0 && (flags & 2048) != 0) {
+            } else if ((flags & 2048) != 0) {
                 /* four bilinear taps a quarter of the scale apart cover the scale x scale block */
                 vec2 tsz = vec2(textureSize(u_tex, 0));
                 float o = 0.25 * tsz.x / pc.texsize.x;
@@ -151,8 +153,8 @@ void main() {
                 t = 0.25 * (texture(u_tex, c + vec2(-d.x, -d.y)) + texture(u_tex, c + vec2(d.x, -d.y)) +
                             texture(u_tex, c + vec2(-d.x, d.y)) + texture(u_tex, c + vec2(d.x, d.y))) * 255.0;
             } else
-                t = ((SPEC_FULL != 0 && (flags & 512) != 0) ? depal_sample(uv, false) : texture(u_tex, uv / pc.texsize.xy)) * 255.0;
-            int  tf    = pc.cfg.x & 7;
+                t = ((flags & 512) != 0 ? depal_sample(uv, false) : texture(u_tex, uv / pc.texsize.xy)) * 255.0;
+            int  tf    = SPEC_TFUNC >= 0 ? SPEC_TFUNC : (pc.cfg.x & 7);
             bool rgba  = (flags & 2) != 0;
             float dscl = ((flags & 4) != 0) ? 2.0 : 1.0;
             vec3 rgb; float al;
@@ -178,7 +180,7 @@ void main() {
 
         /* Alpha test (func order matches ge.c alpha_test). */
         int at = pc.cfg.y, afunc = at & 7;
-        if (afunc != 1) {
+        if ((SPEC & 4096) != 0 && afunc != 1) {
             int amask = (at >> 16) & 0xFF;
             int aref  = ((at >> 8) & 0xFF) & amask;
             int av    = int(col.a + 0.5) & amask;
