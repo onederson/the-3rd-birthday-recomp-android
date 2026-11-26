@@ -1664,14 +1664,27 @@ int sdl3vk_init(const char *title) {
 /* ---- input -------------------------------------------------------------------------- */
 
 #ifdef __ANDROID__
-/* Touch controls state, written by the Java UI thread (TouchControls.nativeTouch) and read
- * once per input poll. Buttons use the PSP bit layout (cross 0x4000, start 0x8, ...) plus
- * TOUCH_MENU for the settings-menu button; the stick is (lx << 8 | ly), or -1 when released. */
+/* Touch controls state, written by the Java UI thread (TouchControls.nativeTouch /
+ * TouchControls.nativeTouchCam) and read once per input poll. Buttons use the PSP bit layout
+ * (cross 0x4000, start 0x8, ...) plus TOUCH_MENU for the settings-menu button; the stick is
+ * (lx << 8 | ly), or -1 when released. Touch camera feeds s_mdx/s_mdy like PC mouse look. */
 #include <jni.h>
 #define TOUCH_MENU 0x80000000u
+#define TOUCH_CAM_PX_PER_DP 1.6f
+/* 0 = SR_TS_SENSITIVITY in recomp.h; declared extern to avoid pulling recomp.h into sdl3vk.c. */
+extern float sr_twinstick_setting(int id);
 static int      s_touch_btn = 0;
 static int      s_touch_stick = -1;
 static uint32_t s_touch_prev = 0;
+static float    s_touch_cam_dx = 0.0f, s_touch_cam_dy = 0.0f;
+static int      s_touch_cam_reset = 0;
+static int      s_touch_cam_lock = 0;
+static void touch_cam_lock(void) {
+    while (__atomic_exchange_n(&s_touch_cam_lock, 1, __ATOMIC_ACQUIRE)) {}
+}
+static void touch_cam_unlock(void) {
+    __atomic_store_n(&s_touch_cam_lock, 0, __ATOMIC_RELEASE);
+}
 JNIEXPORT void JNICALL Java_org_t3brecomp_port_TouchControls_nativeTouch(JNIEnv *env, jclass cls,
                                                                          jint buttons, jint lx, jint ly) {
     (void)env; (void)cls;
@@ -1679,6 +1692,16 @@ JNIEXPORT void JNICALL Java_org_t3brecomp_port_TouchControls_nativeTouch(JNIEnv 
     if (lx >= 0 && ly >= 0) st = ((lx > 255 ? 255 : lx) << 8) | (ly > 255 ? 255 : ly);
     __atomic_store_n(&s_touch_stick, st, __ATOMIC_RELAXED);
     __atomic_store_n(&s_touch_btn, (int)buttons, __ATOMIC_RELAXED);
+}
+JNIEXPORT void JNICALL Java_org_t3brecomp_port_TouchControls_nativeTouchCam(JNIEnv *env, jclass cls,
+                                                                            jfloat dx_dp, jfloat dy_dp,
+                                                                            jint reset) {
+    (void)env; (void)cls;
+    touch_cam_lock();
+    s_touch_cam_dx += (float)dx_dp;
+    s_touch_cam_dy += (float)dy_dp;
+    if (reset > 0) s_touch_cam_reset += (int)reset;
+    touch_cam_unlock();
 }
 #endif
 
@@ -1881,6 +1904,26 @@ static void poll_input(int *quit) {
         s_touch_prev = tb;
         b |= tb & 0xFFFFu;
         if (tst >= 0) { lx = (uint8_t)(tst >> 8); ly = (uint8_t)(tst & 0xFF); }
+
+        float cdx, cdy;
+        int crst;
+        touch_cam_lock();
+        cdx = s_touch_cam_dx; cdy = s_touch_cam_dy; crst = s_touch_cam_reset;
+        s_touch_cam_dx = s_touch_cam_dy = 0.0f;
+        s_touch_cam_reset = 0;
+        touch_cam_unlock();
+        if (cdx != 0.0f || cdy != 0.0f) {
+            /* Touch swipe feeds s_mdx/s_mdy like PC mouse look so twinstick handles inversion and free-aim. */
+            float sens = sr_twinstick_setting(0);
+            if (sens < 0.1f) sens = 0.1f;
+            if (sens > 5.0f) sens = 5.0f;
+            s_mdx += cdx * TOUCH_CAM_PX_PER_DP * sens;
+            s_mdy += cdy * TOUCH_CAM_PX_PER_DP * sens;
+        }
+        if (crst > 0) {
+            s_camreset++;
+            fprintf(stderr, "touch: camera reset\n");
+        }
     }
 #endif
     s_rx = rx < -1.0f ? -1.0f : rx > 1.0f ? 1.0f : rx;

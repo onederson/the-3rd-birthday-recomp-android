@@ -26,6 +26,7 @@ import java.util.Map;
 public class TouchControls extends View {
 
     public static native void nativeTouch(int buttons, int lx, int ly);
+    public static native void nativeTouchCam(float dxDp, float dyDp, int reset);
 
     public static final int BTN_SELECT   = 0x0001;
     public static final int BTN_START    = 0x0008;
@@ -93,6 +94,24 @@ public class TouchControls extends View {
     private final int[] mPointerButton = new int[32];
     private int mAnalogPointerId = -1;
     private boolean mAnalogActive = false;
+
+    // Camera swipe / double-tap (R3) tracking on the right side of the screen
+    private int mCamPointerId = -1;
+    private float mCamLastX = 0f;
+    private float mCamLastY = 0f;
+    private float mCamDownX = 0f;
+    private float mCamDownY = 0f;
+    private long mCamDownTime = 0L;
+    private float mCamMaxMoveDp = 0f;
+    private long mLastCamTapTime = -1L;
+    private float mLastCamTapX = 0f;
+    private float mLastCamTapY = 0f;
+
+    // D-pad group bounds for 8-way sector hit-testing
+    private float mDpadCenterX = 0f;
+    private float mDpadCenterY = 0f;
+    private float mDpadGroupRadius = 0f;
+    private float mDpadDeadRadius = 0f;
 
     private float mAnalogCenterX = 0f;
     private float mAnalogCenterY = 0f;
@@ -538,6 +557,10 @@ public class TouchControls extends View {
             dpadCenterY = clampCenter(dpadCenterY, dpadHalf, h);
         }
         ilDpad.cx = dpadCenterX; ilDpad.cy = dpadCenterY; ilDpad.halfW = dpadHalf; ilDpad.halfH = dpadHalf;
+        mDpadCenterX = dpadCenterX;
+        mDpadCenterY = dpadCenterY;
+        mDpadGroupRadius = dpadOffset + dpadBtnRadius * 1.15f;
+        mDpadDeadRadius = dpadBtnRadius * 0.35f;
 
         mBtnUp.itemScale = sDpad;
         mBtnDown.itemScale = sDpad;
@@ -634,7 +657,32 @@ public class TouchControls extends View {
         }
     }
 
+    private static final int[] DPAD_SECTORS = {
+            BTN_RIGHT,
+            BTN_DOWN | BTN_RIGHT,
+            BTN_DOWN,
+            BTN_DOWN | BTN_LEFT,
+            BTN_LEFT,
+            BTN_UP | BTN_LEFT,
+            BTN_UP,
+            BTN_UP | BTN_RIGHT
+    };
+
     private int getButtonAt(float x, float y) {
+        // D-pad keeps its original PSP role (camera/menus); detect 8 directions inside the group circle
+        // with a small dead center so sliding between cardinals and diagonals feels continuous.
+        if (mDpadGroupRadius > 0f) {
+            float dx = x - mDpadCenterX;
+            float dy = y - mDpadCenterY;
+            float distSq = dx * dx + dy * dy;
+            if (distSq <= mDpadGroupRadius * mDpadGroupRadius) {
+                if (distSq < mDpadDeadRadius * mDpadDeadRadius) return 0;
+                double deg = Math.toDegrees(Math.atan2(dy, dx));
+                int sector = (int) Math.floor(((deg + 360.0 + 22.5) % 360.0) / 45.0) & 7;
+                return DPAD_SECTORS[sector];
+            }
+        }
+
         int bestMask = 0;
         float bestDistSq = Float.MAX_VALUE;
         for (int i = 0; i < mButtons.size(); i++) {
@@ -650,12 +698,36 @@ public class TouchControls extends View {
         return bestMask;
     }
 
+    private void onCamPointerUp(float x, float y, long upTime) {
+        float dp = mDp > 0f ? mDp : 1.0f;
+        float moveDp = (float) Math.hypot(x - mCamDownX, y - mCamDownY) / dp;
+        if (moveDp > mCamMaxMoveDp) mCamMaxMoveDp = moveDp;
+        long durMs = upTime - mCamDownTime;
+        // Quick double-tap in the camera zone triggers R3 camera reset behind Aya.
+        if (mCamMaxMoveDp < 12.0f && durMs >= 0L && durMs < 250L) {
+            long sincePrevMs = upTime - mLastCamTapTime;
+            float distPrevDp = (float) Math.hypot(x - mLastCamTapX, y - mLastCamTapY) / dp;
+            if (mLastCamTapTime >= 0L && sincePrevMs >= 0L && sincePrevMs < 350L && distPrevDp < 60.0f) {
+                if (!mEditMode) nativeTouchCam(0f, 0f, 1);
+                mLastCamTapTime = -1L;
+            } else {
+                mLastCamTapTime = upTime;
+                mLastCamTapX = x;
+                mLastCamTapY = y;
+            }
+        } else {
+            mLastCamTapTime = -1L;
+        }
+        mCamPointerId = -1;
+    }
+
     @Override
     public boolean onTouchEvent(MotionEvent event) {
         if (mEditMode) return false;
         int action = event.getActionMasked();
         int actionIndex = event.getActionIndex();
         int pointerId = event.getPointerId(actionIndex);
+        float dp = mDp > 0f ? mDp : 1.0f;
 
         switch (action) {
             case MotionEvent.ACTION_DOWN:
@@ -673,6 +745,15 @@ public class TouchControls extends View {
                     mAnalogCenterY = y;
                     mAnalogCurrentX = x;
                     mAnalogCurrentY = y;
+                } else if (mCamPointerId == -1 && x >= getWidth() * 0.40f) {
+                    // Right-side swipe drives camera look just like PC mouse look.
+                    mCamPointerId = pointerId;
+                    mCamLastX = x;
+                    mCamLastY = y;
+                    mCamDownX = x;
+                    mCamDownY = y;
+                    mCamDownTime = event.getEventTime();
+                    mCamMaxMoveDp = 0f;
                 }
                 break;
             }
@@ -686,6 +767,16 @@ public class TouchControls extends View {
                     if (pid == mAnalogPointerId) {
                         mAnalogCurrentX = px;
                         mAnalogCurrentY = py;
+                    } else if (pid == mCamPointerId) {
+                        float dxDp = (px - mCamLastX) / dp;
+                        float dyDp = (py - mCamLastY) / dp;
+                        mCamLastX = px;
+                        mCamLastY = py;
+                        float moveDp = (float) Math.hypot(px - mCamDownX, py - mCamDownY) / dp;
+                        if (moveDp > mCamMaxMoveDp) mCamMaxMoveDp = moveDp;
+                        if (!mEditMode && (dxDp != 0f || dyDp != 0f)) {
+                            nativeTouchCam(dxDp, dyDp, 0);
+                        }
                     } else {
                         int oldBtn = getPointerButton(pid);
                         int newBtn = getButtonAt(px, py);
@@ -704,14 +795,24 @@ public class TouchControls extends View {
                 if (pointerId == mAnalogPointerId) {
                     mAnalogPointerId = -1;
                     mAnalogActive = false;
+                } else if (pointerId == mCamPointerId) {
+                    onCamPointerUp(event.getX(actionIndex), event.getY(actionIndex), event.getEventTime());
                 } else {
                     setPointerButton(pointerId, 0);
                 }
                 break;
             }
 
-            case MotionEvent.ACTION_UP:
+            case MotionEvent.ACTION_UP: {
+                if (pointerId == mCamPointerId) {
+                    onCamPointerUp(event.getX(actionIndex), event.getY(actionIndex), event.getEventTime());
+                }
+                resetTouches();
+                return true;
+            }
+
             case MotionEvent.ACTION_CANCEL: {
+                mLastCamTapTime = -1L;
                 resetTouches();
                 return true;
             }
@@ -733,14 +834,20 @@ public class TouchControls extends View {
             float dx = mAnalogCurrentX - mAnalogCenterX;
             float dy = mAnalogCurrentY - mAnalogCenterY;
             float dist = (float) Math.hypot(dx, dy);
-            if (dist > mAnalogRadius) {
-                dx = (dx / dist) * mAnalogRadius;
-                dy = (dy / dist) * mAnalogRadius;
+            // Small radial deadzone keeps tiny thumb jitter from moving Aya while staying active.
+            if (mAnalogRadius <= 0f || dist < mAnalogRadius * 0.12f) {
+                lx = 128;
+                ly = 128;
+            } else {
+                if (dist > mAnalogRadius) {
+                    dx = (dx / dist) * mAnalogRadius;
+                    dy = (dy / dist) * mAnalogRadius;
+                }
+                float normX = dx / mAnalogRadius;
+                float normY = dy / mAnalogRadius;
+                lx = Math.max(0, Math.min(255, Math.round(128.0f + normX * (normX >= 0 ? 127.0f : 128.0f))));
+                ly = Math.max(0, Math.min(255, Math.round(128.0f + normY * (normY >= 0 ? 127.0f : 128.0f))));
             }
-            float normX = dx / mAnalogRadius;
-            float normY = dy / mAnalogRadius;
-            lx = Math.max(0, Math.min(255, Math.round(128.0f + normX * (normX >= 0 ? 127.0f : 128.0f))));
-            ly = Math.max(0, Math.min(255, Math.round(128.0f + normY * (normY >= 0 ? 127.0f : 128.0f))));
         }
 
         boolean stateChanged = (buttons != mLastButtons || lx != mLastLx || ly != mLastLy);
@@ -758,6 +865,7 @@ public class TouchControls extends View {
     public void resetTouches() {
         mAnalogPointerId = -1;
         mAnalogActive = false;
+        mCamPointerId = -1;
         for (int i = 0; i < mPointerButton.length; i++) {
             mPointerButton[i] = 0;
         }
