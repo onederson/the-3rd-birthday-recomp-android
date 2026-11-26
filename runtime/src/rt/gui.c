@@ -199,7 +199,7 @@ void gui_init(const char *title) {
             if (sdl3vk_init(title)) {
                 s_sdl3 = 1;
                 { extern void sr_update_check_start(void); sr_update_check_start(); }
-                s_px = (uint32_t *)malloc(PSP_W * PSP_H * 4);
+                s_px = (uint32_t *)calloc(PSP_W * PSP_H, 4);
                 QueryPerformanceFrequency(&s_freq);
                 QueryPerformanceCounter(&s_last);
                 s_on = 1;
@@ -310,6 +310,8 @@ static void convert_fb(uint32_t fbaddr, int fmt, uint32_t stride) {
     }
 }
 
+static uint32_t s_last_fb, s_last_stride = 512; static int s_last_fmt = 3, s_last_ok = 0;
+
 #ifdef SR_SDL3VK
 /* ---- frame interpolation presentation (see gui_present) ---------------------------------- */
 static int      s_fi_phase = 0;         /* 1: in-between frame due, 2: the held real frame due */
@@ -318,6 +320,10 @@ static int      s_hfr_cap = 99;         /* in-between frames + 1 the device keep
 static void    *s_fi_img = NULL;
 static uint32_t s_fi_fb = 0, s_fi_stride = 0;
 static int      s_fi_fmt = 0;
+
+static double adapt_now(void);
+static void maybe_open_menu(uint32_t fbaddr, int fmt, uint32_t stride);
+static void latch_input(void);
 
 static void fi_show_held(void) {
     int shown = 1;
@@ -336,39 +342,59 @@ void gui_vblank(void) {
     { extern void sr_mods_vblank(void); sr_mods_vblank(); }   /* data mods: memory patches */
     { extern void sr_cheats_vblank(void); sr_cheats_vblank(); }   /* Esc menu > Cheats */
 #ifdef SR_SDL3VK
-    if (s_sdl3 && s_hfr && !sdl3vk_pump()) { sdl3vk_shutdown(); _Exit(0); }   /* input: nobody else presents */
-    if (!s_sdl3 || !s_fi_phase) return;
-    { extern int sched_fast_forward(void); if (sched_fast_forward()) { s_fi_phase = 0; return; } }
-    /* SR_FI_SHOT=n: save the real frame before the n-th in-between frame, that frame and the
-     * real frame after it as screenshots (checking the interpolation) */
-    {
-        static long at = -2, n = 0;
-        static int on_move = 0;
-        if (at == -2) {
-            const char *e = getenv("SR_FI_SHOT");
-            at = e ? atol(e) : -1;
-            on_move = e && !strcmp(e, "move");     /* SR_FI_SHOT=move: while Aya walks */
+    if (!s_on || !s_sdl3) return;
+    extern int sched_fast_forward(void);
+    const int ff = sched_fast_forward();
+    if (ff) s_fi_phase = 0;
+    /* Before the first flip or on static screens (e.g. boot autosave notice) gui_present() does
+     * not run: pump SDL input here (~60 Hz cap during fast-forward) and open the menu if asked. */
+    int pumped = 0;
+    if (!s_fi_phase) {
+        static double next_ff_pump = 0.0;
+        const double now_s = ff ? adapt_now() : 0.0;
+        if (!ff || now_s >= next_ff_pump) {
+            if (ff) next_ff_pump = now_s + 0.016;
+            if (!sdl3vk_pump()) { sdl3vk_shutdown(); _Exit(0); }
+            pumped = 1;
         }
-        if (on_move && at == 0 && sr_twinstick_setting(SR_TS_MOVING) != 0.0f && s_fi_phase == 2) {
-            static int seen = 0;
-            if (++seen == 20) at = n + 2;           /* well into the walk, not its first step */
+    }
+    if (s_fi_phase) {
+        /* SR_FI_SHOT=n: save the real frame before the n-th in-between frame, that frame and the
+         * real frame after it as screenshots (checking the interpolation) */
+        {
+            static long at = -2, n = 0;
+            static int on_move = 0;
+            if (at == -2) {
+                const char *e = getenv("SR_FI_SHOT");
+                at = e ? atol(e) : -1;
+                on_move = e && !strcmp(e, "move");     /* SR_FI_SHOT=move: while Aya walks */
+            }
+            if (on_move && at == 0 && sr_twinstick_setting(SR_TS_MOVING) != 0.0f && s_fi_phase == 2) {
+                static int seen = 0;
+                if (++seen == 20) at = n + 2;           /* well into the walk, not its first step */
+            }
+            /* SR_FI_SHOT=turn: the first in-between frame while the camera is turning */
+            if (at == 0 && sr_twinstick_setting(SR_TS_TURNING) != 0.0f && s_fi_phase == 2) at = n + 2;
+            if (at > 0 && ((s_fi_phase == 2 && (n == at - 1 || n == at)) || (s_fi_phase == 1 && n + 1 == at)))
+                sdl3vk_request_screenshot();
+            if (s_fi_phase == 1) n++;
         }
-        /* SR_FI_SHOT=turn: the first in-between frame while the camera is turning */
-        if (at == 0 && sr_twinstick_setting(SR_TS_TURNING) != 0.0f && s_fi_phase == 2) at = n + 2;
-        if (at > 0 && ((s_fi_phase == 2 && (n == at - 1 || n == at)) || (s_fi_phase == 1 && n + 1 == at)))
-            sdl3vk_request_screenshot();
-        if (s_fi_phase == 1) n++;
+        int shown;
+        if (s_fi_phase == 1) {
+            shown = gegpu_present_interp(s_fi_img);
+            s_fi_phase = 2;
+        } else {
+            shown = gegpu_present(s_fi_fb, s_fi_fmt, s_fi_stride);
+            if (shown < 0) { convert_fb(s_fi_fb, s_fi_fmt, s_fi_stride); shown = sdl3vk_present_rgba(s_px); }
+            s_fi_phase = 0;
+        }
+        if (shown == 0) { sdl3vk_shutdown(); _Exit(0); }
+        pumped = 1;
     }
-    int shown;
-    if (s_fi_phase == 1) {
-        shown = gegpu_present_interp(s_fi_img);
-        s_fi_phase = 2;
-    } else {
-        shown = gegpu_present(s_fi_fb, s_fi_fmt, s_fi_stride);
-        if (shown < 0) { convert_fb(s_fi_fb, s_fi_fmt, s_fi_stride); shown = sdl3vk_present_rgba(s_px); }
-        s_fi_phase = 0;
+    if (pumped) {
+        maybe_open_menu(s_last_ok ? s_last_fb : 0, s_last_ok ? s_last_fmt : 3, s_last_ok ? s_last_stride : 512);
+        latch_input();
     }
-    if (shown == 0) { sdl3vk_shutdown(); _Exit(0); }
 #endif
 }
 
@@ -759,8 +785,6 @@ static int menu_run_android(uint32_t fbaddr, int fmt, uint32_t stride) {
 #endif
 #endif
 
-static uint32_t s_last_fb, s_last_stride = 512; static int s_last_fmt = 3, s_last_ok = 0;
-
 #ifdef SR_SDL3VK
 /* Modal list dialog over the last game frame (the PSP system save/load screens). Items are
  * single lines; details[i] (may hold '
@@ -843,6 +867,28 @@ static void adapt_reset(void) { s_hfr_cap = 99; s_hfr_backoff = 0; adapt_hold(4.
 
 
 #ifdef SR_SDL3VK
+static void latch_input(void) {
+    s_buttons = sdl3vk_buttons();
+    sdl3vk_analog(&s_lx, &s_ly);
+    sdl3vk_rstick(&s_rx, &s_ry);
+    s_pad_present = sdl3vk_pad_present();
+    if (s_input_block) {          /* after the menu: ignore input until everything is released */
+        if (s_buttons == 0 && s_lx > 88 && s_lx < 168 && s_ly > 88 && s_ly < 168) s_input_block = 0;
+        else { s_buttons = 0; s_lx = s_ly = 128; s_rx = s_ry = 0.0f; }
+    }
+}
+
+static void maybe_open_menu(uint32_t fbaddr, int fmt, uint32_t stride) {
+    if (!(sdl3vk_menu_events() & SDL3VK_MENU_TOGGLE)) return;
+    s_fi_phase = 0;
+    sdl3vk_pq_wait(-1);                         /* the menu presents on its own */
+#ifdef __ANDROID__
+    if (!menu_run_android(fbaddr, fmt, stride))
+#endif
+    menu_run(fbaddr, fmt, stride);
+    adapt_hold(3.0);                            /* the menu's pause made vblanks late */
+}
+
 /* A PC that can't keep up with 60 fps here (vblanks keep arriving late) would slow the whole
  * game down, sound included: show the game's own 30 fps for a while, then try again (waiting
  * longer each time it fails, up to a minute). Returns 1 while in-between frames are dropped. */
@@ -938,9 +984,8 @@ void gui_present(uint32_t fbaddr, int fmt, uint32_t stride) {
             shown = gegpu_present(fbaddr, fmt, stride);
             if (shown < 0) { convert_fb(fbaddr, fmt, stride); shown = sdl3vk_present_rgba(s_px); }
             if (shown == 0) { sdl3vk_shutdown(); _Exit(0); }
-            s_buttons = sdl3vk_buttons();
-            sdl3vk_analog(&s_lx, &s_ly);
-            sdl3vk_rstick(&s_rx, &s_ry);
+            maybe_open_menu(fbaddr, fmt, stride);
+            latch_input();
             return;
         }
         { static int once = 0; if (!once) { once = 1; display_refresh_apply(); } }
@@ -1044,23 +1089,8 @@ void gui_present(uint32_t fbaddr, int fmt, uint32_t stride) {
                 }
             }
         }
-        if (sdl3vk_menu_events() & SDL3VK_MENU_TOGGLE) {
-            s_fi_phase = 0;
-            sdl3vk_pq_wait(-1);                         /* the menu presents on its own */
-#ifdef __ANDROID__
-            if (!menu_run_android(fbaddr, fmt, stride))
-#endif
-            menu_run(fbaddr, fmt, stride);
-            adapt_hold(3.0);                            /* the menu's pause made vblanks late */
-        }
-        s_buttons = sdl3vk_buttons();
-        sdl3vk_analog(&s_lx, &s_ly);
-        sdl3vk_rstick(&s_rx, &s_ry);
-        s_pad_present = sdl3vk_pad_present();
-        if (s_input_block) {          /* after the menu: ignore input until everything is released */
-            if (s_buttons == 0 && s_lx > 88 && s_lx < 168 && s_ly > 88 && s_ly < 168) s_input_block = 0;
-            else { s_buttons = 0; s_lx = s_ly = 128; s_rx = s_ry = 0.0f; }
-        }
+        maybe_open_menu(fbaddr, fmt, stride);
+        latch_input();
         goto pace;
     }
 #endif

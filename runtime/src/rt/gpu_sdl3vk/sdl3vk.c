@@ -2396,6 +2396,7 @@ int sdl3vk_present_image(void *vk_image) {
 }
 
 void sdl3vk_shutdown(void) {
+    s_menu_ev = 0;
     if (s_pqthr) {
         SDL_LockMutex(s_pqmx); s_pq_quit = 1; SDL_BroadcastCondition(s_pqcv); SDL_UnlockMutex(s_pqmx);
         SDL_WaitThread(s_pqthr, NULL); s_pqthr = NULL;

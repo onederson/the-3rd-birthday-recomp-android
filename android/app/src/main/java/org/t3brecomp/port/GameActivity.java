@@ -55,8 +55,16 @@ public class GameActivity extends SDLActivity implements SettingsPanel.Host {
         // panel open, Back closes it.
         if (Build.VERSION.SDK_INT >= 33) {
             OnBackInvokedCallback consume = () -> {
+                // A Back key (button nav, adb) already went through dispatchKeyEvent and then
+                // reaches this callback too: acting again closed the panel and reopened the menu.
+                if (android.os.SystemClock.uptimeMillis() - mLastBackKeyMs < 600) return;
                 if (isEditingLayout()) mTouchEditor.cancel();
                 else if (mSettings != null && mSettings.isOpen()) mSettings.close();
+                else if (!SDLActivity.mBrokenLibraries) {
+                    // Android 13+ gesture back invokes this callback instead of KEYCODE_BACK.
+                    SDLActivity.onNativeKeyDown(KeyEvent.KEYCODE_BACK);
+                    SDLActivity.onNativeKeyUp(KeyEvent.KEYCODE_BACK);
+                }
             };
             getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
                     OnBackInvokedDispatcher.PRIORITY_DEFAULT, consume);
@@ -70,7 +78,7 @@ public class GameActivity extends SDLActivity implements SettingsPanel.Host {
     /** Called by the runtime (game thread, settings_android.c) with every setting as JSON. */
     public static void showSettingsStatic(String json) {
         GameActivity a = sInstance;
-        if (a == null) throw new IllegalStateException("no activity");
+        if (a == null || a.isFinishing() || a.isDestroyed()) throw new IllegalStateException("no activity");
         a.showSettings(json);
     }
 
@@ -281,10 +289,12 @@ public class GameActivity extends SDLActivity implements SettingsPanel.Host {
      *  the panel used to swallow the release, so the game saw both held for good and stopped
      *  reacting to any input. */
     private final java.util.HashSet<Integer> mGameDown = new java.util.HashSet<>();
+    private long mLastBackKeyMs;   /* last KEYCODE_BACK seen as a key event (see the back callback) */
 
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
         final int id = (event.getDeviceId() << 16) | (event.getKeyCode() & 0xFFFF);
+        if (event.getKeyCode() == KeyEvent.KEYCODE_BACK) mLastBackKeyMs = android.os.SystemClock.uptimeMillis();
         if (isEditingLayout()) {
             if (event.getAction() == KeyEvent.ACTION_UP && mGameDown.remove(id))
                 return super.dispatchKeyEvent(event);

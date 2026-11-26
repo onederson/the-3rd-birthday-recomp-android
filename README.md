@@ -69,8 +69,7 @@ Tested on a **Moto G200** (Snapdragon 888 / Adreno 660, 144 Hz display) with GPU
 ## Status & Known Issues
 
 - **HUD Edges**: Disabled by default on Android (see `docs/android/hud_edges_research.md`).
-- **Audio Crackling at High FPS**: At `3x/144` and `4x/144`, audio can crackle because audio production falls behind real-time (measured: `91–95%` of real-time at `3x/144` and `66–75%` at `4x/144`, compared to `100%` at `1x/60`). This is under investigation.
-- **Opening Save Warning**: The native settings menu does not open during the initial save warning screen.
+- **Audio at 4x/144**: the game thread sometimes waits on the GPU long enough to leave a short audio block (measured on the G200: 0-6 per 5 s at `4x/144`, none at `3x/144` or below). Rare clicks are possible at `4x/144`.
 
 ## Credits & License
 
