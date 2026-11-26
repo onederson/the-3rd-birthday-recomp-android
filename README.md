@@ -2,6 +2,11 @@
 
 Native Android (`arm64-v8a`) build of *The 3rd Birthday* through static recompilation, with a Vulkan renderer tuned for phones.
 
+> ## New here? Start with the step-by-step guide
+> **[How to install (English)](TUTORIAL_EN.md)** · **[Como instalar (Português)](TUTORIAL.md)**
+>
+> From zero to playing: what you need, how to get your game file, which programs to install, building the app, putting it on your phone, and fixing common problems. No programming knowledge needed.
+
 ## Legal Notice
 
 This repository **does not contain or distribute any Square Enix code, assets, or game data**. You must provide your own legal copy (UMD/ISO) of *The 3rd Birthday* (`ULUS10567`). The recompiled C code and APK assets are generated locally from your own disc image. Fan translations (such as PT-BR, which only modifies `3rd.pkg`) work with your patched ISO.
@@ -44,6 +49,9 @@ Tested on a **Moto G200** (Snapdragon 888 / Adreno 660, 144 Hz display) with GPU
 
 ## Building
 
+New to this? Follow the [step-by-step guide](TUTORIAL_EN.md) instead. Short version for developers:
+
+
 1. Place your own `ULUS10567` disc image (`*.iso`) in the repository root or `../game_original/`, or pass its path explicitly.
 2. Build the recompiler / generate `build/ULUS10567` via `scripts/build.sh` (or let `scripts/android_build.ps1` run the EBOOT decryption and code generation steps automatically).
 3. Build the Android APK (and optionally install it and push your ISO):
@@ -75,4 +83,4 @@ Tested on a **Moto G200** (Snapdragon 888 / Adreno 660, 144 Hz display) with GPU
 
 ## Português (resumo)
 
-Este repositório é um port para Android (`arm64-v8a`) da recompilação estática de *The 3rd Birthday* (`ULUS10567`), sob licença **GPL-2.0-or-later**. Nenhum arquivo ou código da Square Enix está incluído: você precisa da sua própria cópia (UMD/ISO), e traduções feitas por fãs (como PT-BR, que altera apenas o `3rd.pkg`) funcionam normalmente. O port traz resolução interna de 1x a 4x ao vivo, até 144 FPS, otimizações Vulkan para Android, áudio via SDL3/AAudio, controles por toque com editor de layout, suporte a controle físico e menu de ajustes nativo pelo botão Voltar. Para compilar no Windows, use `scripts/build.sh` e `scripts/android_build.ps1 -Install -PushIso`.
+Este repositório é um port para Android (`arm64-v8a`) da recompilação estática de *The 3rd Birthday* (`ULUS10567`), sob licença **GPL-2.0-or-later**. Nenhum arquivo ou código da Square Enix está incluído: você precisa da sua própria cópia (UMD/ISO), e traduções feitas por fãs (como PT-BR, que altera apenas o `3rd.pkg`) funcionam normalmente. O port traz resolução interna de 1x a 4x ao vivo, até 144 FPS, otimizações Vulkan para Android, áudio via SDL3/AAudio, controles por toque com editor de layout, suporte a controle físico e menu de ajustes nativo pelo botão Voltar. **Para instalar, siga o passo a passo: [TUTORIAL.md](TUTORIAL.md).**
