@@ -34,17 +34,31 @@ set(RT_SRCS
     platform/win_compat.c platform/fiber_posix.c
     platform/android/driver_android.c platform/android/h264_android.c
     platform/android/osk_android.c platform/android/update_android.c
-    platform/android/settings_android.c)
+    platform/android/settings_android.c platform/android/eboot_jni.cpp)
 list(TRANSFORM RT_SRCS PREPEND "${RT}/")
 
 set(AT3_SRCS atrac atrac3 atrac3plus atrac3plusdec atrac3plusdsp get_bits compat fft mem)
 list(TRANSFORM AT3_SRCS PREPEND "${TP}/at3_standalone/")
 list(TRANSFORM AT3_SRCS APPEND ".cpp")
 
+# Built as an OBJECT library so eboot_decrypt/shim/Common/Log.h stays isolated from at3_shim/Common/Log.h.
+set(ED_DIR "${TP}/eboot_decrypt")
+set(ED_KIRK AES SHA1 bn ec kirk_engine amctrl)
+list(TRANSFORM ED_KIRK PREPEND "${ED_DIR}/libkirk/")
+list(TRANSFORM ED_KIRK APPEND ".c")
+add_library(eboot_decrypt OBJECT ${ED_KIRK} "${ED_DIR}/eboot_decrypt.cpp" "${ED_DIR}/PrxDecrypter.cpp")
+set_target_properties(eboot_decrypt PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(eboot_decrypt PRIVATE "${ED_DIR}/shim" "${ED_DIR}")
+target_compile_definitions(eboot_decrypt PRIVATE T3B_EBOOT_NO_MAIN _GNU_SOURCE)
+target_compile_options(eboot_decrypt PRIVATE -O2 -w
+                       $<$<COMPILE_LANGUAGE:C>:-std=gnu11>
+                       $<$<COMPILE_LANGUAGE:CXX>:-std=c++17>)
+
 add_library(main SHARED ${RT_SRCS} ${AT3_SRCS} "${RT}/at3_bridge.cpp"
-            "${TP}/xbrz/xbrz.cpp" "${TP}/xbrz/xbrz_c.cpp")
+            "${TP}/xbrz/xbrz.cpp" "${TP}/xbrz/xbrz_c.cpp"
+            $<TARGET_OBJECTS:eboot_decrypt>)
 target_include_directories(main PRIVATE "${RT}" "${RT}/platform" "${OUT}" "${DEPS}"
-                           "${TP}/at3_standalone" "${TP}/at3_shim")
+                           "${TP}/at3_standalone" "${TP}/at3_shim" "${ED_DIR}")
 target_compile_definitions(main PRIVATE SR_SDL3VK _GNU_SOURCE SR_VERSION="${T3B_VERSION}")
 target_compile_options(main PRIVATE -O2 -fno-math-errno -w
                        $<$<COMPILE_LANGUAGE:C>:-std=gnu11>
