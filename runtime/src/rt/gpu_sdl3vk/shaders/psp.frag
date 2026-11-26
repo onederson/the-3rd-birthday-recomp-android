@@ -20,6 +20,11 @@ layout(location = 0, index = 1) out vec4 o_blend;
 
 layout(set = 0, binding = 0) uniform sampler2D u_tex;
 
+/* Specialization (ge_gpu.c PipeKey.full): 0 builds the pipeline without the render-target
+ * palette and low-res read paths (flags 512/2048), which only a few draws use. The driver drops
+ * that code, so ordinary draws run a smaller shader (fewer registers, more pixels in flight). */
+layout(constant_id = 0) const int SPEC_FULL = 1;
+
 /* flags bits (pc.cfg.x >> 8): 1 textured, 2 texfunc-RGBA, 4 color-double, 8 fog,
  * 16 persp (apply minz/maxz), 32 clear mode, 64 nearest-filter (+0.5 texel shift),
  * 128 premultiply rgb by 2*alpha (PSP src blend factor DOUBLE_SRC_ALPHA with VK factor
@@ -136,9 +141,9 @@ void main() {
             vec2 uv = v_uv / rw;
             uv += pc.texsize.zw;
             vec4 t;
-            if ((flags & 2048) != 0 && (flags & 512) != 0) {
+            if (SPEC_FULL != 0 && (flags & 2048) != 0 && (flags & 512) != 0) {
                 t = depal_sample(uv, true) * 255.0;
-            } else if ((flags & 2048) != 0) {
+            } else if (SPEC_FULL != 0 && (flags & 2048) != 0) {
                 /* four bilinear taps a quarter of the scale apart cover the scale x scale block */
                 vec2 tsz = vec2(textureSize(u_tex, 0));
                 float o = 0.25 * tsz.x / pc.texsize.x;
@@ -146,7 +151,7 @@ void main() {
                 t = 0.25 * (texture(u_tex, c + vec2(-d.x, -d.y)) + texture(u_tex, c + vec2(d.x, -d.y)) +
                             texture(u_tex, c + vec2(-d.x, d.y)) + texture(u_tex, c + vec2(d.x, d.y))) * 255.0;
             } else
-                t = ((flags & 512) != 0 ? depal_sample(uv, false) : texture(u_tex, uv / pc.texsize.xy)) * 255.0;
+                t = ((SPEC_FULL != 0 && (flags & 512) != 0) ? depal_sample(uv, false) : texture(u_tex, uv / pc.texsize.xy)) * 255.0;
             int  tf    = pc.cfg.x & 7;
             bool rgba  = (flags & 2) != 0;
             float dscl = ((flags & 4) != 0) ? 2.0 : 1.0;

@@ -108,6 +108,8 @@ static void handle(SOCKET c, char *line) {
     } else if (!strcmp(cmd, "set") && sscanf(line, "%*s %31s %f", g_ctrl_set_k, &g_ctrl_set_v) == 2) {
         /* test: a settings-panel change ("set res 4", "set fps 144"), applied on the game thread */
         __atomic_store_n(&g_ctrl_set_pending, 1, __ATOMIC_RELEASE); reply(c, "ok\n");
+    } else if (!strcmp(cmd, "spec") && sscanf(line, "%*s %lu", &a) == 1) {   /* A/B: "spec 0" = full shader everywhere */
+        extern volatile int g_spec_off; g_spec_off = a ? 0 : 1; reply(c, "ok\n");
     } else if (!strcmp(cmd, "vcount")) {
         snprintf(out, sizeof out, "ok %lld\n", (long long)s_vbl);
         reply(c, out);

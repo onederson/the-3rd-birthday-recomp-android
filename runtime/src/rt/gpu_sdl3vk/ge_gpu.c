@@ -97,7 +97,10 @@ typedef struct {
     uint8_t ztest, zwrite, zfunc;          /* VkCompareOp */
     uint8_t cmask;                         /* VkColorComponentFlags */
     uint8_t arepl;                         /* alpha = stencil value (texenv.w), not blended */
+    uint8_t full;                          /* fragment shader with the depal/low-res paths (SPEC_FULL) */
 } PipeKey;
+/* SR_CTRL "spec 0": every pipeline gets the full shader (A/B of the specialization, live) */
+volatile int g_spec_off = 0;
 
 typedef struct {
     PipeKey key;
@@ -535,6 +538,10 @@ static VkPipeline pipe_create(const PipeKey *k) {
     };
     st[0].stage = VK_SHADER_STAGE_VERTEX_BIT;   st[0].module = s_vs; st[0].pName = "main";
     st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT; st[1].module = s_fs; st[1].pName = "main";
+    const int32_t spec_full = k->full ? 1 : 0;
+    const VkSpecializationMapEntry sme = { 0, 0, sizeof(int32_t) };
+    const VkSpecializationInfo spi = { 1, &sme, sizeof(spec_full), &spec_full };
+    st[1].pSpecializationInfo = &spi;
 
     VkVertexInputBindingDescription bind[2] = { { 0, sizeof(GpuVert), VK_VERTEX_INPUT_RATE_VERTEX },
                                                 { 1, sizeof(PushVS), VK_VERTEX_INPUT_RATE_INSTANCE } };
@@ -1917,6 +1924,7 @@ static void build_state(int persp, int sprite, Batch *b) {
         }
     }
     b->pc.cfg[0] = (int32_t)((g->tex_func & 7) | ((uint32_t)flags << 8));
+    b->key.full = (g_spec_off || (flags & (F_DEPAL | F_LOWRES))) ? 1 : 0;
 }
 
 /* ---- built-state template (state rebuilt per CHANGE, not per primitive) ------------------ */
