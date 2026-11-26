@@ -52,10 +52,32 @@ static VkSemaphore      s_sem_acq, s_sem_done[8];   /* done: one per swapchain i
  * GPU that is several ms a frame). Now it waits only for the present two frames back. Every
  * host-written buffer a present reads (staging, labels, menu) is rewritten only after
  * present_drain(); screenshots wait for their own frame. */
-#define PRESENT_FRAMES 2
+#define PRESENT_FRAMES 4   /* blits in flight (the flip thread presents them) */
 static VkCommandBuffer  s_pcmd[PRESENT_FRAMES];
 static VkFence          s_pfence[PRESENT_FRAMES];   /* created signaled */
 static VkSemaphore      s_psem_acq[PRESENT_FRAMES];
+/* Flip thread (high refresh rate): Adreno's vkQueuePresentKHR blocks until the GPU has run the
+ * blit, which waits in the queue behind the game thread's replays (~5 ms at 4x). Presenting on
+ * the presenter thread made it wait that long per frame, so at 144 Hz it fell behind while the
+ * GPU still had time to spare. The presenter thread now only submits the blit at the frame's
+ * time; this thread presents each one, in order, as soon as its blit has run. */
+static SDL_Thread    *s_flthr;
+static SDL_Mutex     *s_flmx;
+static SDL_Condition *s_flcv;
+typedef struct { uint32_t idx; int slot; } FlipEnt;
+static FlipEnt s_fl[PRESENT_FRAMES];
+static int s_fl_n = 0, s_fl_busy = 0, s_fl_quit = 0;
+static volatile int s_fl_slot[PRESENT_FRAMES];   /* the slot's blit is queued or being presented */
+static volatile VkResult s_fl_res = VK_SUCCESS;  /* last present's error, handled by the next present */
+volatile int g_pres_async = 1;                   /* SR_CTRL "presasync" */
+/* Wait until every queued flip has been presented (before the swapchain changes, or the game
+ * thread presents on its own). */
+static void flip_drain(void) {
+    if (!s_flmx) return;
+    SDL_LockMutex(s_flmx);
+    while (s_fl_n || s_fl_busy) SDL_WaitCondition(s_flcv, s_flmx);
+    SDL_UnlockMutex(s_flmx);
+}
 static int              s_pf = 0;
 static void present_drain(void);
 static SDL_Mutex *s_pmx, *s_qmx, *s_pqmx;   /* presenter thread: see sdl3vk_pq_push */
@@ -470,6 +492,7 @@ static int create_swapchain(void) {
     uint32_t n = caps.minImageCount + 1;
     if (caps.maxImageCount && n > caps.maxImageCount) n = caps.maxImageCount;
 
+    flip_drain();
     VkSwapchainKHR old = s_swap;
     VkSwapchainCreateInfoKHR sci = { VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR };
     sci.surface          = s_surf;
@@ -1535,6 +1558,7 @@ int sdl3vk_init(const char *title) {
     VK_TRY(vkCreateDevice(s_pdev, &dci, NULL, &s_dev));
     vkGetDeviceQueue(s_dev, s_qfam, 0, &s_queue);
     s_pmx = SDL_CreateMutex(); s_qmx = SDL_CreateMutex(); s_pqmx = SDL_CreateMutex(); s_pqcv = SDL_CreateCondition();
+    s_flmx = SDL_CreateMutex(); s_flcv = SDL_CreateCondition();
 
     VkCommandPoolCreateInfo cpi = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
     cpi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -1904,6 +1928,7 @@ static int surface_rebuild(void) {
     const Uint64 now = SDL_GetTicks();
     if (now < next_try) return 0;
     next_try = now + 250;
+    flip_drain();
     { sdl3vk_qlock(); vkDeviceWaitIdle(s_dev); sdl3vk_qunlock(); }
     destroy_swapchain();
     if (s_surf) { vkDestroySurfaceKHR(s_inst, s_surf, NULL); s_surf = VK_NULL_HANDLE; }
@@ -1918,10 +1943,29 @@ static int surface_rebuild(void) {
 /* Common present: blit `src` (already TRANSFER_SRC_OPTIMAL; srcw x srch source region)
  * onto the swapchain with aspect-correct letterboxing. upload!=NULL additionally
  * records the staging->s_fbimg copy first (the CPU framebuffer path). */
+static SDL_Thread *s_pqthr;
+static SDL_ThreadID s_pqtid;
+static int SDLCALL flip_thread(void *u);
 static int present_locked(VkImage src, int srcw, int srch, int do_upload) {
+    /* the presenter thread hands the present to the flip thread */
+    const int async = g_pres_async && s_flmx && s_pqthr && SDL_GetCurrentThreadID() == s_pqtid;
+    if (!async) flip_drain();
+    {   /* a present the flip thread could not make: rebuild here (swapchain state is ours) */
+        const VkResult fr = s_fl_res;
+        if (fr != VK_SUCCESS) {
+            flip_drain(); s_fl_res = VK_SUCCESS;
+            if (fr == VK_ERROR_SURFACE_LOST_KHR) surface_rebuild();
+            else if (SWAP_STALE(fr)) { sdl3vk_qlock(); vkDeviceWaitIdle(s_dev); sdl3vk_qunlock(); create_swapchain(); }
+        }
+    }
     for (int attempt = 0; attempt < 2; attempt++) {
-        /* this slot's previous present (two frames back) must be done before its command
+        /* this slot's previous present (PRESENT_FRAMES back) must be done before its command
          * buffer and acquire semaphore are reused */
+        if (s_fl_slot[s_pf]) {
+            SDL_LockMutex(s_flmx);
+            while (s_fl_slot[s_pf]) SDL_WaitCondition(s_flcv, s_flmx);
+            SDL_UnlockMutex(s_flmx);
+        }
         s_cmd = s_pcmd[s_pf]; s_fence = s_pfence[s_pf]; s_sem_acq = s_psem_acq[s_pf];
         vkWaitForFences(s_dev, 1, &s_fence, VK_TRUE, UINT64_MAX);
         if (!s_swap || !s_surf) {                /* lost earlier, not made again yet */
@@ -2047,7 +2091,19 @@ static int present_locked(VkImage src, int srcw, int srch, int do_upload) {
         vkResetFences(s_dev, 1, &s_fence);
         sdl3vk_qlock();
         vkQueueSubmit(s_queue, 1, &si, s_fence);
+        const int slot = s_pf;
         s_pf = (s_pf + 1) % PRESENT_FRAMES;
+        if (async) {
+            sdl3vk_qunlock();
+            if (!s_flthr) s_flthr = SDL_CreateThread(flip_thread, "flip", NULL);
+            SDL_LockMutex(s_flmx);
+            s_fl_slot[slot] = 1;
+            s_fl[s_fl_n].idx = idx; s_fl[s_fl_n].slot = slot; s_fl_n++;
+            SDL_BroadcastCondition(s_flcv);
+            SDL_UnlockMutex(s_flmx);
+            if (s_shot_pending) { vkWaitForFences(s_dev, 1, &s_fence, VK_TRUE, UINT64_MAX); shot_save(); }
+            break;
+        }
 
         VkPresentInfoKHR pi = { VK_STRUCTURE_TYPE_PRESENT_INFO_KHR };
         pi.waitSemaphoreCount = 1;
@@ -2091,14 +2147,42 @@ static int present_locked(VkImage src, int srcw, int srch, int do_upload) {
     return 1;
 }
 
+static int SDLCALL flip_thread(void *u) {
+    (void)u;
+    SDL_SetCurrentThreadPriority(SDL_THREAD_PRIORITY_HIGH);
+    SDL_LockMutex(s_flmx);
+    for (;;) {
+        while (!s_fl_n && !s_fl_quit) SDL_WaitCondition(s_flcv, s_flmx);
+        if (s_fl_quit) break;
+        const FlipEnt e = s_fl[0];
+        s_fl_n--; memmove(&s_fl[0], &s_fl[1], (size_t)s_fl_n * sizeof(FlipEnt));
+        s_fl_busy = 1;
+        SDL_UnlockMutex(s_flmx);
+        vkWaitForFences(s_dev, 1, &s_pfence[e.slot], VK_TRUE, UINT64_MAX);   /* the blit has run */
+        VkPresentInfoKHR pi = { VK_STRUCTURE_TYPE_PRESENT_INFO_KHR };
+        pi.waitSemaphoreCount = 1;
+        pi.pWaitSemaphores = &s_sem_done[e.idx];
+        pi.swapchainCount = 1;
+        pi.pSwapchains = &s_swap;
+        pi.pImageIndices = &e.idx;
+        sdl3vk_qlock();
+        const VkResult pr = vkQueuePresentKHR(s_queue, &pi);
+        sdl3vk_qunlock();
+        if (pr != VK_SUCCESS && pr != VK_SUBOPTIMAL_KHR) s_fl_res = pr;
+        SDL_LockMutex(s_flmx);
+        s_fl_slot[e.slot] = 0; s_fl_busy = 0;
+        SDL_BroadcastCondition(s_flcv);
+    }
+    SDL_UnlockMutex(s_flmx);
+    return 0;
+}
+
 /* ---- presenter thread (high refresh rate) --------------------------------------------------
  * The game thread renders a game frame's in-between images all at once and queues them here with
  * the time each should reach the screen; this thread shows them at those times, so the display
  * can run at 90/120/144 Hz while the game keeps its own 30/60 fps clock. s_pmx keeps the present
  * state (command buffers, swapchain, labels) to one thread at a time, s_qmx the VkQueue (the GE
  * backend submits from the game thread). Lock order: s_pmx, then s_qmx. */
-static SDL_Thread *s_pqthr;
-static SDL_ThreadID s_pqtid;
 typedef struct { VkImage img; int w, h, set; Uint64 when; } PqEnt;
 #define PQ_MAX 32
 static PqEnt s_pq[PQ_MAX];
@@ -2185,6 +2269,7 @@ void sdl3vk_pq_wait(int set) {
         SDL_WaitCondition(s_pqcv, s_pqmx);
     }
     SDL_UnlockMutex(s_pqmx);
+    if (set < 0) flip_drain();
 }
 
 void sdl3vk_pq_stats(unsigned *shown, unsigned *dropped) {
@@ -2229,6 +2314,7 @@ float sdl3vk_target_hz(void) {
 
 static void present_drain(void) {
     if (s_pmx) SDL_LockMutex(s_pmx);
+    flip_drain();
     if (s_pfence[0]) vkWaitForFences(s_dev, PRESENT_FRAMES, s_pfence, VK_TRUE, UINT64_MAX);
     if (s_pmx) SDL_UnlockMutex(s_pmx);
 }

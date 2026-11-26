@@ -112,6 +112,8 @@ static void handle(SOCKET c, char *line) {
         extern volatile int g_spec_off; g_spec_off = a ? 0 : 1; reply(c, "ok\n");
     } else if (!strcmp(cmd, "glowtaps") && sscanf(line, "%*s %lu", &a) == 1) {   /* A/B: glow buffer reads per block */
         extern volatile int g_glow_taps; g_glow_taps = (a == 4 || a == 5) ? (int)a : 1; reply(c, "ok\n");
+    } else if (!strcmp(cmd, "presasync") && sscanf(line, "%*s %lu", &a) == 1) {   /* A/B: flip thread presents */
+        extern volatile int g_pres_async; g_pres_async = (int)a; reply(c, "ok\n");
     } else if (!strcmp(cmd, "vcount")) {
         snprintf(out, sizeof out, "ok %lld\n", (long long)s_vbl);
         reply(c, out);
