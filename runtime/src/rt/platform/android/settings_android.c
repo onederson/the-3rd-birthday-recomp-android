@@ -48,8 +48,8 @@ int sa_poll(char *key, int cap, float *val) {
 /* GameActivity's class, kept from JNI_OnLoad: it runs on the Java thread that loads libmain.so,
  * whose class loader sees the app's classes. (From the game thread FindClass only sees the system
  * classes, and SDL_GetAndroidActivity returns NULL there.) */
-static jclass s_act_cls;
-static jmethodID s_show, s_refresh;
+static jclass s_act_cls, s_osk_cls;
+static jmethodID s_show, s_refresh, s_osk;
 
 JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
     (void)reserved;
@@ -61,6 +61,14 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
         s_show = (*env)->GetStaticMethodID(env, c, "showSettingsStatic", "(Ljava/lang/String;)V");
         s_refresh = (*env)->GetStaticMethodID(env, c, "setRefreshStatic", "(I)V");
         (*env)->DeleteLocalRef(env, c);
+    }
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    jclass oc = (*env)->FindClass(env, "org/t3brecomp/port/OskDialog");
+    if (oc) {
+        s_osk_cls = (jclass)(*env)->NewGlobalRef(env, oc);
+        s_osk = (*env)->GetStaticMethodID(env, oc, "oskInputStatic",
+                                          "(Ljava/lang/String;Ljava/lang/String;I)Ljava/lang/String;");
+        (*env)->DeleteLocalRef(env, oc);
     }
     if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
     return JNI_VERSION_1_6;
@@ -135,4 +143,66 @@ void sa_set_refresh(int hz) {
     pthread_attr_setstacksize(&at, 1 << 20);
     if (pthread_create(&t, &at, refresh_thread, NULL) == 0) pthread_join(t, NULL);
     pthread_attr_destroy(&at);
+}
+
+/* ---- on-screen keyboard (OskDialog.java) ------------------------------------------------- */
+typedef struct {
+    const char *title;
+    const char *initial;
+    char *out;
+    int cap;
+    int ok;
+} OskCall;
+
+static void *osk_thread(void *arg) {
+    OskCall *c = (OskCall *)arg;
+    JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
+    if (!env || !s_osk_cls || !s_osk) {
+        fprintf(stderr, "osk: Java dialog unavailable (env %p, class %p)\n", (void *)env, (void *)s_osk_cls);
+        return NULL;
+    }
+    jstring jt = (*env)->NewStringUTF(env, c->title ? c->title : "");
+    jstring ji = (*env)->NewStringUTF(env, c->initial ? c->initial : "");
+    jint max_len = (jint)(c->cap > 0 ? c->cap - 1 : 0);
+    jstring jr = (jstring)(*env)->CallStaticObjectMethod(env, s_osk_cls, s_osk, jt, ji, max_len);
+    if (jt) (*env)->DeleteLocalRef(env, jt);
+    if (ji) (*env)->DeleteLocalRef(env, ji);
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionDescribe(env);
+        (*env)->ExceptionClear(env);
+        if (jr) (*env)->DeleteLocalRef(env, jr);
+        return NULL;
+    }
+    if (!jr) return NULL;
+    const char *u = (*env)->GetStringUTFChars(env, jr, NULL);
+    if (u) {
+        size_t full = SDL_strlcpy(c->out, u, (size_t)c->cap);
+        if (full >= (size_t)c->cap && c->cap > 1 && (((unsigned char)u[c->cap - 1] & 0xC0u) == 0x80u)) {
+            int end = c->cap - 1;
+            while (end > 0 && (((unsigned char)c->out[end - 1] & 0xC0u) == 0x80u)) end--;
+            if (end > 0 && (((unsigned char)c->out[end - 1] & 0xC0u) == 0xC0u)) end--;
+            c->out[end] = '\0';
+        }
+        (*env)->ReleaseStringUTFChars(env, jr, u);
+        c->ok = 1;
+    }
+    (*env)->DeleteLocalRef(env, jr);
+    return NULL;
+}
+
+/* Open the Java OSK dialog on an auxiliary 1 MB-stack thread. Returns 1 with UTF-8 in out_utf8,
+ * or 0 on cancel/failure. */
+int sa_osk(const char *title_utf8, const char *initial_utf8, char *out_utf8, int cap) {
+    if (!out_utf8 || cap <= 0) return 0;
+    out_utf8[0] = '\0';
+    OskCall c = { title_utf8, initial_utf8, out_utf8, cap, 0 };
+    pthread_t t;
+    pthread_attr_t at;
+    pthread_attr_init(&at);
+    pthread_attr_setstacksize(&at, 1 << 20);
+    const int r = pthread_create(&t, &at, osk_thread, &c);
+    pthread_attr_destroy(&at);
+    if (r != 0) return 0;
+    pthread_join(t, NULL);
+    return c.ok;
 }
