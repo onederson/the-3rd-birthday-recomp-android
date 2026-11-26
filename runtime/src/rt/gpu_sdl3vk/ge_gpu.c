@@ -89,7 +89,7 @@ typedef struct { float x, y, z, rw, u, v, fog; uint32_t rgba;
 /* fragment push constants (must match psp.frag PC block) */
 typedef struct { int32_t cfg[4]; float texenv[4]; float fogcol[4]; float texsize[4]; int32_t depal[4]; } PushPC;
 enum { F_TEX = 1, F_RGBA = 2, F_DBL = 4, F_FOG = 8, F_PERSP = 16, F_CLEAR = 32,
-       F_NEAREST = 64, F_SA2X = 128, F_SA2XI = 256, F_DEPAL = 512, F_STENCIL = 1024, F_LOWRES = 2048 };
+       F_NEAREST = 64, F_SA2X = 128, F_SA2XI = 256, F_DEPAL = 512, F_STENCIL = 1024, F_LOWRES = 2048, F_LOWRES1 = 8192 };
 
 typedef struct {
     uint8_t blend_on, srcf, dstf, eq;      /* VkBlendFactor / VkBlendOp values */
@@ -102,6 +102,9 @@ typedef struct {
 } PipeKey;
 /* SR_CTRL "spec 0": every pipeline gets the full shader (A/B of the specialization, live) */
 volatile int g_spec_off = 0;
+/* glow buffer reads: palette reads per 1x block (1: the block's centre, 4: four-point average).
+ * SR_CTRL "glowtaps 1|4" (A/B, live) */
+volatile int g_glow_taps = 1;
 
 typedef struct {
     PipeKey key;
@@ -1893,6 +1896,7 @@ static void build_state(int persp, int sprite, Batch *b) {
                   static int sharp = -1; if (sharp < 0) sharp = getenv("SR_GLOWSHARP") ? 1 : 0;   /* A/B tests */
                   if (s_sc > 1 && !sharp && !remap && linear && g_ge_glow_buf && src->fba == (g_ge_glow_buf & 0x001FFFFFu)) {
                       flags |= F_LOWRES;
+                      if (g_glow_taps == 1) flags |= F_LOWRES1;
                       static int n = 0;
                       if (n++ < 3) fprintf(stderr, "gegpu: glow buffer read softened (%ux%u, scale %d)\n", (unsigned)g->tex_w, (unsigned)g->tex_h, s_sc);
                   } }
@@ -1981,7 +1985,7 @@ static void build_state(int persp, int sprite, Batch *b) {
     /* the shader variant: exactly these flags (+ 4096 alpha test on) and texture function */
     if (g_spec_off) { b->key.spec = 0xFFFF; b->key.tfunc = 0xFF; }
     else {
-        b->key.spec = (uint16_t)((flags & 0xFFF) | ((b->pc.cfg[1] & 7) != 1 ? 4096 : 0));
+        b->key.spec = (uint16_t)((flags & 0x2FFF) | ((b->pc.cfg[1] & 7) != 1 ? 4096 : 0));
         b->key.tfunc = (flags & F_TEX) ? (uint8_t)(g->tex_func & 7) : 0;
     }
 }

@@ -83,6 +83,9 @@ vec4 depal_1x(ivec2 t) {
  * (four points at the block's quarters), each read through the palette. */
 vec4 depal_block(ivec2 t, vec2 sc) {
     vec2 b = vec2(t) * sc;
+    /* flags 8192: one point at the block's centre, where the PSP's own 1x render samples the
+     * pixel. The glow composite covers the whole screen: 4 instead of 16 palette reads a pixel. */
+    if ((((pc.cfg.x >> 8) & SPEC) & 8192) != 0) return depal_texel(ivec2(b + sc * 0.5));
     return 0.25 * (depal_texel(ivec2(b + sc * vec2(0.25, 0.25))) + depal_texel(ivec2(b + sc * vec2(0.75, 0.25))) +
                    depal_texel(ivec2(b + sc * vec2(0.25, 0.75))) + depal_texel(ivec2(b + sc * vec2(0.75, 0.75))));
 }
