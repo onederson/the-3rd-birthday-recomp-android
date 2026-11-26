@@ -181,6 +181,7 @@ public final class Imports {
         if (parent != null) {
             Files.createDirectories(parent);
         }
-        Files.writeString(outPath, toToml(stubs), StandardCharsets.ISO_8859_1);
+        // Files.writeString needs Android 13 (API 33); the app runs from Android 10 (API 29)
+        Files.write(outPath, toToml(stubs).getBytes(StandardCharsets.ISO_8859_1));
     }
 }
