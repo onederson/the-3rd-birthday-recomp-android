@@ -1,8 +1,12 @@
 package org.t3brecomp.port.recomp;
 
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.HashSet;
 import java.util.NavigableMap;
+import java.util.Set;
 
 /**
  * Command-line entry point for the Java recompilation pipeline.
@@ -86,6 +90,83 @@ public final class RecompCli {
                 System.out.print(LaunchEntry.formatEntryLine(entry) + "\n");
                 return 0;
             }
+            case "codegen": {
+                if (args.length != 6) {
+                    printUsage();
+                    return 2;
+                }
+                Path elfPath = Paths.get(args[1]);
+                long base = parseHex32(args[2]);
+                Path tomlPath = Paths.get(args[3]);
+                Path hooksPath = Paths.get(args[4]);
+                Path outPath = Paths.get(args[5]);
+                Elf elf = new Elf(elfPath, base);
+                Codegen.HooksConfig hooksCfg = Codegen.parseHooksFile(hooksPath);
+                Codegen.Result res = Codegen.generate(elf, tomlPath, hooksCfg, outPath);
+                System.out.printf("wrote %s: %d/%d functions (%d trapping stubs)%n",
+                        outPath, res.emittedCount, res.totalCount, res.stubbed.size());
+                return 0;
+            }
+            case "split": {
+                if (args.length != 3) {
+                    printUsage();
+                    return 2;
+                }
+                Path srcPath = Paths.get(args[1]);
+                Path outDir = Paths.get(args[2]);
+                SplitRecomp.SplitResult res = SplitRecomp.split(srcPath, outDir);
+                System.out.printf("%d functions -> %d chunks + tail in %s%n",
+                        res.functionCount, res.chunkCount, outDir);
+                return 0;
+            }
+            case "all": {
+                if (args.length != 5) {
+                    printUsage();
+                    return 2;
+                }
+                Path elfPath = Paths.get(args[1]);
+                long base = parseHex32(args[2]);
+                Path hooksPath = Paths.get(args[3]);
+                Path outDir = Paths.get(args[4]);
+                Files.createDirectories(outDir);
+
+                Elf elf = new Elf(elfPath, base);
+                if (elf.reloc != null) {
+                    elf.reloc.writeImage(outDir.resolve("image.bin"));
+                } else {
+                    PrxLoad prx = new PrxLoad(new Elf(elfPath, null), base);
+                    prx.relocate();
+                    prx.writeImage(outDir.resolve("image.bin"));
+                }
+
+                NavigableMap<Long, Imports.ImportEntry> stubs = Imports.parseImports(elf);
+                Imports.writeToml(stubs, outDir.resolve("imports.toml"));
+
+                Analyze.AnalysisResult analysis = Analyze.analyze(elf);
+                Analyze.Model model = Analyze.buildModel(elf, analysis.functions);
+                Analyze.emitToml(model, outDir.resolve("functions.toml"));
+
+                Set<Long> funcAddrs = new HashSet<>(model.functions.size() * 2);
+                for (Analyze.FunctionEntry fn : model.functions) {
+                    if ("function".equals(fn.kind())) {
+                        funcAddrs.add(fn.addr());
+                    }
+                }
+
+                Codegen.HooksConfig hooksCfg = Codegen.parseHooksFile(hooksPath);
+                Path recompPath = outDir.resolve("recomp.c");
+                Codegen.Result cgRes = Codegen.generate(elf, funcAddrs, hooksCfg, recompPath);
+                SplitRecomp.SplitResult spRes = SplitRecomp.split(recompPath, outDir.resolve("gen"));
+                Files.deleteIfExists(recompPath);
+
+                long entry = LaunchEntry.computeEntry(elf, base);
+                Files.write(outDir.resolve("launch_entry.txt"),
+                        (LaunchEntry.formatEntryLine(entry) + "\n").getBytes(StandardCharsets.US_ASCII));
+
+                System.out.printf("all: %d/%d functions -> %d chunks + tail in %s%n",
+                        cgRes.emittedCount, cgRes.totalCount, spRes.chunkCount, outDir.resolve("gen"));
+                return 0;
+            }
             default:
                 printUsage();
                 return 2;
@@ -118,5 +199,8 @@ public final class RecompCli {
         System.err.println("  RecompCli imports <elf> <basehex> <out imports.toml>");
         System.err.println("  RecompCli analyze <elf> <basehex> <out functions.toml>");
         System.err.println("  RecompCli entry <elf> <basehex>");
+        System.err.println("  RecompCli codegen <elf> <basehex> <functions.toml> <hooksfile> <out recomp.c>");
+        System.err.println("  RecompCli split <recomp.c> <outdir>");
+        System.err.println("  RecompCli all <elf> <basehex> <hooksfile> <outdir>");
     }
 }
