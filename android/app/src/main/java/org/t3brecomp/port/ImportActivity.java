@@ -95,6 +95,11 @@ public class ImportActivity extends Activity implements ImportService.Listener {
             openGame();
             return;
         }
+        // The app was closed in the middle of a build (process killed): pick it up again.
+        if (!ImportService.sRunning && ImportService.wasActive(this)
+                && GameInstall.getResumeInfo(this).hasWorkProgress()) {
+            ImportService.startResume(this);
+        }
         Intent i = new Intent(this, ImportService.class);
         mBound = bindService(i, mConn, Context.BIND_AUTO_CREATE);
         refreshUi();
@@ -205,8 +210,8 @@ public class ImportActivity extends Activity implements ImportService.Listener {
 
         mDescView = new TextView(this);
         mDescView.setText(GameInstall.L(
-                "Escolha o arquivo .iso do seu jogo (ULUS10567). O celular vai montar o jogo uma vez; leva uns 20 a 40 minutos. Deixe na tomada.",
-                "Choose your game's .iso file (ULUS10567). Your phone will build the game once; it takes about 20 to 40 minutes. Keep it plugged in."));
+                "Escolha o arquivo .iso do seu jogo (ULUS10567). O celular vai montar o jogo uma vez; leva uns 10 a 20 minutos. Deixe na tomada.",
+                "Choose your game's .iso file (ULUS10567). Your phone will build the game once; it takes about 10 to 20 minutes. Keep it plugged in."));
         mDescView.setTextColor(C_SUB);
         mDescView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
         mDescView.setLineSpacing(dp(2), 1.0f);

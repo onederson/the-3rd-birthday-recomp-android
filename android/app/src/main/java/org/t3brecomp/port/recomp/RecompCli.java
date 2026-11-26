@@ -39,6 +39,16 @@ public final class RecompCli {
             Path hooksPath,
             Path outDir,
             ProgressListener progress) throws IOException {
+        return runAll(elfPath, base, hooksPath, outDir, progress, 4.0);
+    }
+
+    public static AllResult runAll(
+            Path elfPath,
+            long base,
+            Path hooksPath,
+            Path outDir,
+            ProgressListener progress,
+            double chunkMb) throws IOException {
         Files.createDirectories(outDir);
         report(progress, 0.00f, "image");
 
@@ -83,7 +93,7 @@ public final class RecompCli {
                     });
             checkCancelled();
             report(progress, 0.85f, "split");
-            spRes = SplitRecomp.split(recompPath, outDir.resolve("gen"));
+            spRes = SplitRecomp.split(recompPath, outDir.resolve("gen"), chunkMb);
         } finally {
             Files.deleteIfExists(recompPath);
         }

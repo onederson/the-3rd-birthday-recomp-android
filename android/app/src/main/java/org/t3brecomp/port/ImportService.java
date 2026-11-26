@@ -5,6 +5,7 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.ComponentCallbacks2;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
@@ -33,6 +34,20 @@ public class ImportService extends Service {
     private static final int NOTIF_PROGRESS_ID = 1001;
     private static final int NOTIF_DONE_ID = 1002;
     private static final long WAKELOCK_TIMEOUT_MS = 2L * 60L * 60L * 1000L;
+    private static final String PREFS_SERVICE = "t3b_service";
+    private static final String KEY_ACTIVE = "active";
+
+    /** True while a build is running in this process. */
+    public static volatile boolean sRunning = false;
+
+    /** True when a build was started and has not ended (done, cancelled or error). Survives process death. */
+    public static boolean wasActive(Context ctx) {
+        return ctx.getSharedPreferences(PREFS_SERVICE, MODE_PRIVATE).getBoolean(KEY_ACTIVE, false);
+    }
+
+    private static void setActive(Context ctx, boolean active) {
+        ctx.getSharedPreferences(PREFS_SERVICE, MODE_PRIVATE).edit().putBoolean(KEY_ACTIVE, active).apply();
+    }
 
     public enum Status {
         IDLE,
@@ -124,10 +139,24 @@ public class ImportService extends Service {
         if (ACTION_START.equals(action) || intent == null) {
             Uri uri = intent != null ? intent.getData() : null;
             if (mWorker == null || !mWorker.isAlive()) {
+                // Restarted by Android after the process was killed: resume only if a build was in progress.
+                if (intent == null && !wasActive(this)) {
+                    stopSelf();
+                    return START_NOT_STICKY;
+                }
                 startWork(uri);
             }
         }
-        return START_NOT_STICKY;
+        // START_STICKY: if Android kills the process mid-build, it recreates the service (null intent)
+        // and the build continues from the files already on disk.
+        return START_STICKY;
+    }
+
+    @Override
+    public void onTrimMemory(int level) {
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            GameInstall.sMemPressure.incrementAndGet();
+        }
     }
 
     @Override
@@ -199,14 +228,14 @@ public class ImportService extends Service {
 
     private void postDoneNotification() {
         if (mNotifMgr == null || mListener != null) return;
-        Intent openIntent = new Intent(this, ImportActivity.class);
-        openIntent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        Intent openIntent = new Intent(this, GameActivity.class);
+        openIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         PendingIntent contentPi = PendingIntent.getActivity(
                 this, 2, openIntent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         Notification n = new Notification.Builder(this, CHANNEL_ID)
                 .setSmallIcon(android.R.drawable.stat_sys_download_done)
                 .setContentTitle("The 3rd Birthday")
-                .setContentText(GameInstall.L("Jogo pronto para jogar!", "Game is ready to play!"))
+                .setContentText(GameInstall.L("Jogo pronto! Toque para jogar", "Game ready! Tap to play"))
                 .setContentIntent(contentPi)
                 .setAutoCancel(true)
                 .build();
@@ -228,6 +257,8 @@ public class ImportService extends Service {
 
     private void finishState(Snapshot snap) {
         mState = snap;
+        sRunning = false;
+        setActive(this, false);
         saveLastError(this, snap);
         stopForeground(STOP_FOREGROUND_REMOVE);
         notifyListener(snap);
@@ -294,7 +325,11 @@ public class ImportService extends Service {
         saveLastError(this, null);
         if (mNotifMgr != null) mNotifMgr.cancel(NOTIF_DONE_ID);
 
-        String initTitle = GameInstall.L("Preparando...", "Preparing...");
+        String initTitle = uri == null
+                ? GameInstall.L("Continuando a montagem...", "Continuing the build...")
+                : GameInstall.L("Preparando...", "Preparing...");
+        sRunning = true;
+        setActive(this, true);
         mState = new Snapshot(Status.RUNNING, 0, initTitle, "", null, true);
         startForegroundCompat(buildProgressNotification(initTitle, "", 0));
         notifyListener(mState);
@@ -374,10 +409,18 @@ public class ImportService extends Service {
             // Step 4d: compile chunks with zig cc
             String compTitle = GameInstall.L("Compilando jogo...", "Compiling game...");
             updateProgress(280, compTitle, "", true);
-            List<File> objs = GameInstall.compileAll(this, workDir, kitDir, cancel, mProcesses, (done, total, jobs) -> {
+            final long[] lastCompMs = { 0L };
+            List<File> objs = GameInstall.compileAll(this, workDir, kitDir, cancel, mProcesses,
+                    (done, total, running, etaMs) -> {
+                long now = android.os.SystemClock.uptimeMillis();
+                boolean last = total > 0 && done >= total;
+                // At most one text update per second (the last one always goes through).
+                if (!last && lastCompMs[0] != 0L && now - lastCompMs[0] < 1000L) return;
+                lastCompMs[0] = now;
+                int pct = total > 0 ? (done * 100) / total : 100;
                 int p = 280 + (total > 0 ? (done * 670) / total : 670); // 280..950
-                String det = done + " / " + total + " (" + jobs + "x)";
-                updateProgress(p, compTitle, det, false);
+                updateProgress(p, compTitle + " " + pct + "%",
+                        GameInstall.compileDetail(etaMs, running), false);
             });
 
             // Step 4e: link & finalize

@@ -59,6 +59,13 @@ public final class GameInstall {
 
     private static volatile boolean sNativeLoaded = false;
 
+    /** Bumped by ImportService on each low-memory trim request from Android. */
+    public static final AtomicInteger sMemPressure = new AtomicInteger(0);
+    /** Free RAM needed before starting one more zig job: 1.0 GB reserve + 0.6 GB per job. */
+    private static final long START_MIN_AVAIL = GB + (long) (0.6 * GB);
+    /** Chunk size used on the phone (1 MB, see SplitRecomp). The PC keeps 4 MB. */
+    public static final double PHONE_CHUNK_MB = 1.0;
+
     private GameInstall() {}
 
     public static boolean isPt() {
@@ -97,7 +104,8 @@ public final class GameInstall {
     }
 
     public interface CompileProgress {
-        void onChunk(int done, int total, int jobs);
+        /** etaMs < 0 means "not measured yet". */
+        void onChunk(int done, int total, int running, long etaMs);
     }
 
     public static final class ProcessTracker {
@@ -306,21 +314,6 @@ public final class GameInstall {
         return new ResumeInfo(hasIso, hasElf, hasRecomp, objs, total);
     }
 
-    public static int computeCompileJobs(Context ctx) {
-        ActivityManager am = (ActivityManager) ctx.getSystemService(Context.ACTIVITY_SERVICE);
-        double totalGb = 4.0;
-        if (am != null) {
-            ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
-            am.getMemoryInfo(mi);
-            if (mi.totalMem > 0) {
-                totalGb = mi.totalMem / (double) GB;
-            }
-        }
-        int cores = Math.max(1, Runtime.getRuntime().availableProcessors());
-        int byRam = (int) Math.floor((totalGb - 2.5) / 1.6);
-        return Math.max(1, Math.min(cores, byRam));
-    }
-
     // ---------------------------------------------------------------- space & ISO checks
 
     public static long queryUriSize(Context ctx, Uri uri) {
@@ -348,6 +341,23 @@ public final class GameInstall {
         if (target == null) return 0L;
         StatFs fs = new StatFs(target.getAbsolutePath());
         return fs.getAvailableBytes();
+    }
+
+    /** Text shown under the compile step: time left and how many jobs run now. */
+    public static String compileDetail(long etaMs, int running) {
+        String eta;
+        if (etaMs < 0) {
+            eta = L("calculando tempo...", "calculating time...");
+        } else {
+            long min = (etaMs + 59999L) / 60000L;
+            if (min <= 1) {
+                eta = L("faltam menos de 1 min", "less than 1 min left");
+            } else {
+                eta = L("faltam ~" + min + " min", "about " + min + " min left");
+            }
+        }
+        if (running <= 0) return eta;
+        return eta + ", " + running + " " + L("ao mesmo tempo", "at a time");
     }
 
     public static String formatSize(long bytes) {
@@ -805,13 +815,18 @@ public final class GameInstall {
         okFile.delete();
         if (cancel != null && cancel.isCancelled()) throw new CancelledException();
 
+        // Chunk size changed: old chunks/objects would not match the new generated files.
+        deleteRecursive(new File(workDir, "gen"));
+        deleteRecursive(new File(workDir, "objs"));
+
         try {
             RecompCli.runAll(
                     elfFile.toPath(),
                     GAME_BASE,
                     hooksFile.toPath(),
                     workDir.toPath(),
-                    progress);
+                    progress,
+                    PHONE_CHUNK_MB);
         } catch (IOException e) {
             if (cancel != null && cancel.isCancelled()) {
                 throw new CancelledException();
@@ -910,10 +925,13 @@ public final class GameInstall {
         }
 
         final int totalCount = sources.size();
-        final int jobs = Math.min(computeCompileJobs(ctx), Math.max(1, pendingSrc.size()));
-        final AtomicInteger doneCount = new AtomicInteger(alreadyDone);
+        final CompileSched s = new CompileSched(totalCount, alreadyDone, pendingSrc.size());
+        final int cores = Math.max(1, Runtime.getRuntime().availableProcessors());
+        final int maxJobs = Math.max(1, Math.min(Math.min(cores, 8), pendingSrc.size()));
+        s.target = maxJobs;
+        final ActivityManager am = (ActivityManager) ctx.getSystemService(Context.ACTIVITY_SERVICE);
         if (progress != null) {
-            progress.onChunk(alreadyDone, totalCount, jobs);
+            progress.onChunk(alreadyDone, totalCount, 0, -1L);
         }
         if (pendingSrc.isEmpty()) {
             return allObjs;
@@ -925,16 +943,24 @@ public final class GameInstall {
         final String incGame = "-I" + new File(kitDir, "game").getAbsolutePath();
         final String incGen = "-I" + genDir.getAbsolutePath();
 
-        final AtomicInteger nextIndex = new AtomicInteger(0);
-        final AtomicBoolean failed = new AtomicBoolean(false);
-        final AtomicReference<InstallException> firstError = new AtomicReference<>(null);
-
-        List<Thread> workers = new ArrayList<>(jobs);
-        for (int w = 0; w < jobs; w++) {
+        List<Thread> workers = new ArrayList<>(maxJobs);
+        for (int w = 0; w < maxJobs; w++) {
             Thread t = new Thread(() -> {
-                while (!failed.get() && (cancel == null || !cancel.isCancelled())) {
-                    int idx = nextIndex.getAndIncrement();
-                    if (idx >= pendingSrc.size()) break;
+                while (true) {
+                    int idx;
+                    int doneNow;
+                    int runningNow;
+                    long etaNow;
+                    synchronized (s.lock) {
+                        idx = s.waitForSlot(am, cancel);
+                        doneNow = s.doneCount;
+                        runningNow = s.running;
+                        etaNow = s.etaMs();
+                    }
+                    if (idx < 0) break;
+                    if (progress != null) {
+                        progress.onChunk(doneNow, totalCount, runningNow, etaNow);
+                    }
 
                     File src = pendingSrc.get(idx);
                     File obj = pendingObj.get(idx);
@@ -964,26 +990,61 @@ public final class GameInstall {
                             "-o", tmpObj.getAbsolutePath()
                     );
 
+                    long startNs = System.nanoTime();
                     ProcessOutput po = runZigProcess(cmd, workDir, zigLib, zigCache, zigTmp, cancel, tracker);
+                    long durMs = (System.nanoTime() - startNs) / 1000000L;
+
                     if (cancel != null && cancel.isCancelled()) {
                         tmpObj.delete();
+                        synchronized (s.lock) {
+                            s.running--;
+                            s.lock.notifyAll();
+                        }
                         break;
                     }
+
                     if (po.exitCode == 0 && tmpObj.isFile() && tmpObj.length() > 0 && tmpObj.renameTo(obj)) {
-                        int d = doneCount.incrementAndGet();
+                        synchronized (s.lock) {
+                            s.running--;
+                            s.doneCount++;
+                            s.okCount++;
+                            s.sumDurMs += durMs;
+                            s.lock.notifyAll();
+                            doneNow = s.doneCount;
+                            runningNow = s.running;
+                            etaNow = s.etaMs();
+                        }
                         if (progress != null) {
-                            progress.onChunk(d, totalCount, jobs);
+                            progress.onChunk(doneNow, totalCount, runningNow, etaNow);
                         }
-                    } else {
-                        tmpObj.delete();
-                        if (!failed.getAndSet(true)) {
-                            String msg = L("Erro ao compilar " + src.getName() + " (codigo " + po.exitCode + ").",
-                                           "Failed to compile " + src.getName() + " (exit " + po.exitCode + ").");
-                            firstError.compareAndSet(null, new InstallException(msg, po.tailOutput, true));
-                            tracker.killAll();
-                        }
-                        break;
+                        continue;
                     }
+
+                    tmpObj.delete();
+                    // Killed by the system (signal): exit code is 128 + signal number.
+                    boolean signalKill = po.exitCode > 128 && po.exitCode <= 192;
+                    boolean requeued = false;
+                    boolean firstFailure = false;
+                    String msg = L("Erro ao compilar " + src.getName() + " (codigo " + po.exitCode + ").",
+                                   "Failed to compile " + src.getName() + " (exit " + po.exitCode + ").");
+                    synchronized (s.lock) {
+                        s.running--;
+                        if (!s.failed && signalKill && s.attempts[idx] == 0) {
+                            s.attempts[idx]++;
+                            s.queue.addLast(idx);
+                            s.halveTarget();
+                            requeued = true;
+                        } else if (!s.failed) {
+                            s.failed = true;
+                            s.firstError = new InstallException(msg, po.tailOutput, true);
+                            firstFailure = true;
+                        }
+                        s.lock.notifyAll();
+                    }
+                    if (firstFailure) {
+                        tracker.killAll();
+                    }
+                    if (!requeued) break;
                 }
             }, "t3b-cc-" + w);
             workers.add(t);
@@ -1003,11 +1064,97 @@ public final class GameInstall {
         if (cancel != null && cancel.isCancelled()) {
             throw new CancelledException();
         }
-        InstallException err = firstError.get();
+        InstallException err = s.firstError;
         if (err != null) {
             throw err;
         }
         return allObjs;
+    }
+
+    /**
+     * Shared state of one compileAll run. Fields are guarded by {@code lock}.
+     * Decides when a new zig process may start: free RAM, the current job target,
+     * and Android's low-memory signals (which halve the target).
+     */
+    private static final class CompileSched {
+        final Object lock = new Object();
+        final int total;
+        final ArrayDeque<Integer> queue = new ArrayDeque<>();
+        final int[] attempts;
+        int doneCount;
+        int running;
+        int target = 1;
+        int okCount;
+        long sumDurMs;
+        long startsCount;
+        long startsRunningSum;
+        boolean failed;
+        InstallException firstError;
+        private int seenPressure;
+        private boolean lowSeen;
+        private long lastAvail = Long.MAX_VALUE;
+
+        CompileSched(int total, int alreadyDone, int pending) {
+            this.total = total;
+            this.doneCount = alreadyDone;
+            this.attempts = new int[pending];
+            for (int i = 0; i < pending; i++) queue.addLast(i);
+            this.seenPressure = sMemPressure.get();
+        }
+
+        void halveTarget() {
+            target = Math.max(1, target / 2);
+        }
+
+        /** Next index to compile, or -1 when nothing more should run. Call with lock held. */
+        int waitForSlot(ActivityManager am, CancelSignal cancel) {
+            while (true) {
+                if (failed || queue.isEmpty() || (cancel != null && cancel.isCancelled())) return -1;
+                applyMemoryPolicy(am);
+                // Always allow one job; more only while there is free RAM.
+                if (running == 0 || (running < target && lastAvail >= START_MIN_AVAIL)) {
+                    int idx = queue.pollFirst();
+                    running++;
+                    startsCount++;
+                    startsRunningSum += running;
+                    return idx;
+                }
+                try {
+                    lock.wait(500L);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return -1;
+                }
+            }
+        }
+
+        private void applyMemoryPolicy(ActivityManager am) {
+            if (am == null) {
+                lastAvail = Long.MAX_VALUE;
+                return;
+            }
+            int pressure = sMemPressure.get();
+            if (pressure != seenPressure) {
+                seenPressure = pressure;
+                halveTarget();
+            }
+            ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
+            am.getMemoryInfo(mi);
+            if (mi.lowMemory && !lowSeen) {
+                halveTarget();
+            }
+            lowSeen = mi.lowMemory;
+            lastAvail = mi.availMem;
+        }
+
+        /** Estimated ms left, or -1 until 5 chunks have finished in this session. Call with lock held. */
+        long etaMs() {
+            if (okCount < 5) return -1L;
+            double avgMs = sumDurMs / (double) okCount;
+            double avgJobs = startsCount > 0 ? startsRunningSum / (double) startsCount : 1.0;
+            long remaining = Math.max(0, total - doneCount);
+            return (long) (remaining * avgMs / Math.max(1.0, avgJobs));
+        }
     }
 
     // ---------------------------------------------------------------- step 6: link & finalize
