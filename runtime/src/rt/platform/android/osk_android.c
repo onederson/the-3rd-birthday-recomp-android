@@ -6,7 +6,7 @@
 #include <stdlib.h>
 #include <wchar.h>
 
-extern int sa_osk(const char *title_utf8, const char *initial_utf8, char *out_utf8, int cap);
+extern int sa_osk(const char *title_utf8, const char *initial_utf8, char *out_utf8, int cap, int max_chars);
 
 static void utf32_to_utf8(const wchar_t *src, char *dst, int dst_cap) {
     if (!dst || dst_cap <= 0) return;
@@ -78,7 +78,8 @@ int sr_osk_input(const wchar_t *desc, const wchar_t *initial, wchar_t *out, int 
     char title_utf8[512];
     char initial_utf8[1024];
     char stack_out[1024];
-    char *out_utf8 = (cap <= (int)sizeof(stack_out)) ? stack_out : (char *)malloc((size_t)cap);
+    const int out_bytes = cap * 4;              /* UTF-8 needs up to 4 bytes per character */
+    char *out_utf8 = (out_bytes <= (int)sizeof(stack_out)) ? stack_out : (char *)malloc((size_t)out_bytes);
     if (!out_utf8) {
         copy_initial(initial, out, cap);
         return 1;
@@ -88,7 +89,7 @@ int sr_osk_input(const wchar_t *desc, const wchar_t *initial, wchar_t *out, int 
     utf32_to_utf8(initial, initial_utf8, (int)sizeof(initial_utf8));
 
     fprintf(stderr, "osk: shown\n");
-    int ok = sa_osk(title_utf8, initial_utf8, out_utf8, cap);
+    int ok = sa_osk(title_utf8, initial_utf8, out_utf8, out_bytes, cap - 1);
     if (ok) {
         int n = utf8_to_utf32(out_utf8, out, cap);
         fprintf(stderr, "osk: ok (%d chars)\n", n);

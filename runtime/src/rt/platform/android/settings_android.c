@@ -151,6 +151,7 @@ typedef struct {
     const char *initial;
     char *out;
     int cap;
+    int max_chars;
     int ok;
 } OskCall;
 
@@ -163,7 +164,7 @@ static void *osk_thread(void *arg) {
     }
     jstring jt = (*env)->NewStringUTF(env, c->title ? c->title : "");
     jstring ji = (*env)->NewStringUTF(env, c->initial ? c->initial : "");
-    jint max_len = (jint)(c->cap > 0 ? c->cap - 1 : 0);
+    jint max_len = (jint)(c->max_chars > 0 ? c->max_chars : 0);
     jstring jr = (jstring)(*env)->CallStaticObjectMethod(env, s_osk_cls, s_osk, jt, ji, max_len);
     if (jt) (*env)->DeleteLocalRef(env, jt);
     if (ji) (*env)->DeleteLocalRef(env, ji);
@@ -191,11 +192,11 @@ static void *osk_thread(void *arg) {
 }
 
 /* Open the Java OSK dialog on an auxiliary 1 MB-stack thread. Returns 1 with UTF-8 in out_utf8,
- * or 0 on cancel/failure. */
-int sa_osk(const char *title_utf8, const char *initial_utf8, char *out_utf8, int cap) {
+ * or 0 on cancel/failure. cap: bytes of out_utf8; max_chars: the dialog's length limit. */
+int sa_osk(const char *title_utf8, const char *initial_utf8, char *out_utf8, int cap, int max_chars) {
     if (!out_utf8 || cap <= 0) return 0;
     out_utf8[0] = '\0';
-    OskCall c = { title_utf8, initial_utf8, out_utf8, cap, 0 };
+    OskCall c = { title_utf8, initial_utf8, out_utf8, cap, max_chars, 0 };
     pthread_t t;
     pthread_attr_t at;
     pthread_attr_init(&at);
