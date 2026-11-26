@@ -8,7 +8,7 @@
 # 5. -Install: adb install; -PushIso: copies the disc image into the app's folder on the phone
 #
 # The APK contains code made from YOUR disc: it is for your own use. Do not share it.
-param([string]$Iso = '', [string]$Game = 'ULUS10567', [string]$Msys = 'C:\Users\Vendel\tools\msys64',
+param([string]$Iso = '', [string]$Game = 'ULUS10567', [string]$Msys = '',
       [switch]$Install, [switch]$PushIso, [string]$Device = '', [switch]$Debug)
 
 $ErrorActionPreference = 'Stop'
@@ -18,6 +18,13 @@ $elf = Join-Path $root "dumps\${Game}_EBOOT.elf"
 $base = '0x08804000'
 $rtt = Join-Path $root 'runtime\tools'
 New-Item -ItemType Directory -Force $out | Out-Null
+
+# MSYS2 (only needed once, for step 1): the usual install folders, or -Msys <folder>
+if (-not $Msys) {
+    foreach ($c in 'C:\msys64', (Join-Path $env:USERPROFILE 'tools\msys64'), 'D:\msys64', 'E:\msys64') {
+        if (Test-Path "$c\usr\bin\bash.exe") { $Msys = $c; break }
+    }
+}
 
 if (-not $Iso) {
     $cand = @(Get-ChildItem $root -Filter *.iso -ErrorAction SilentlyContinue) +
@@ -29,6 +36,9 @@ if (-not $Iso) {
 
 # 1. decrypted EBOOT
 if (-not (Test-Path $elf)) {
+    if (-not $Msys -or -not (Test-Path "$Msys\usr\bin\bash.exe")) {
+        throw 'MSYS2 not found. Install it from https://www.msys2.org (default C:\msys64) and, in its UCRT64 window, run: pacman -S --needed mingw-w64-ucrt-x86_64-gcc'
+    }
     New-Item -ItemType Directory -Force (Split-Path $elf) | Out-Null
     $env:MSYSTEM = 'UCRT64'; $env:CHERE_INVOKING = '1'
     Push-Location $root
@@ -95,6 +105,15 @@ if (-not (Test-Path "$deps\xxhash.h")) {
     Invoke-WebRequest https://raw.githubusercontent.com/Cyan4973/xxHash/v0.8.3/xxhash.h -OutFile "$deps\xxhash.h"
 }
 $env:ANDROID_HOME = "$env:LOCALAPPDATA\Android\Sdk"
+# Android Studio brings its own Java and adb: use them when the system has none
+if (-not $env:JAVA_HOME) {
+    foreach ($j in "$env:ProgramFiles\Android\Android Studio\jbr", "$env:LOCALAPPDATA\Programs\Android Studio\jbr") {
+        if (Test-Path "$j\bin\java.exe") { $env:JAVA_HOME = $j; break }
+    }
+}
+if (-not (Get-Command adb -ErrorAction SilentlyContinue) -and (Test-Path "$env:ANDROID_HOME\platform-tools\adb.exe")) {
+    $env:Path = "$env:ANDROID_HOME\platform-tools;$env:Path"
+}
 $task = if ($Debug) { 'assembleDebug' } else { 'assembleRelease' }
 Push-Location (Join-Path $root 'android')
 try { & .\gradlew.bat $task "-Pt3bGame=$Game" --console=plain; if ($LASTEXITCODE) { throw 'gradle failed' } }
