@@ -60,6 +60,21 @@ public final class RecompCli {
                 System.out.printf("imports: %d stubs written to %s%n", stubs.size(), outPath);
                 return 0;
             }
+            case "analyze": {
+                if (args.length != 4) {
+                    printUsage();
+                    return 2;
+                }
+                Path elfPath = Paths.get(args[1]);
+                long base = parseHex32(args[2]);
+                Path outPath = Paths.get(args[3]);
+                Elf elf = new Elf(elfPath, base);
+                Analyze.AnalysisResult res = Analyze.analyze(elf);
+                Analyze.Model model = Analyze.buildModel(elf, res.functions);
+                Analyze.emitToml(model, outPath);
+                System.out.printf("analyze: %d functions written to %s%n", model.functions.size(), outPath);
+                return 0;
+            }
             case "entry": {
                 if (args.length != 3) {
                     printUsage();
@@ -101,6 +116,7 @@ public final class RecompCli {
         System.err.println("usage:");
         System.err.println("  RecompCli prxload <elf> <basehex> <out image.bin>");
         System.err.println("  RecompCli imports <elf> <basehex> <out imports.toml>");
+        System.err.println("  RecompCli analyze <elf> <basehex> <out functions.toml>");
         System.err.println("  RecompCli entry <elf> <basehex>");
     }
 }

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Compiles org.t3brecomp.port.recomp/*.java, runs prxload/imports/entry on the reference ELF,
+# Compiles org.t3brecomp.port.recomp/*.java, runs prxload/imports/analyze/entry on the reference ELF,
 # and byte-compares outputs against the Python reference with cmp.
 set -euo pipefail
 
@@ -50,9 +50,10 @@ REF_ELF="$MAIN/dumps/ULUS10567_EBOOT.elf"
 REF_BUILD="$MAIN/build/ULUS10567"
 REF_IMAGE="$REF_BUILD/image.bin"
 REF_IMPORTS="$REF_BUILD/imports.toml"
+REF_FUNCTIONS="$REF_BUILD/functions.toml"
 REF_LAUNCH="$REF_BUILD/launch.cfg"
 
-for req in "$REF_ELF" "$REF_IMAGE" "$REF_IMPORTS" "$REF_LAUNCH"; do
+for req in "$REF_ELF" "$REF_IMAGE" "$REF_IMPORTS" "$REF_FUNCTIONS" "$REF_LAUNCH"; do
   if [ ! -f "$req" ]; then
     echo "error: reference file missing: $req" >&2
     exit 1
@@ -79,6 +80,7 @@ BASE_HEX="0x08804000"
 
 "$JAVA" -cp "$CLASSES_HOST" org.t3brecomp.port.recomp.RecompCli prxload "$ELF_HOST" "$BASE_HEX" "$OUT_HOST/image.bin" >/dev/null
 "$JAVA" -cp "$CLASSES_HOST" org.t3brecomp.port.recomp.RecompCli imports "$ELF_HOST" "$BASE_HEX" "$OUT_HOST/imports.toml" >/dev/null
+"$JAVA" -cp "$CLASSES_HOST" org.t3brecomp.port.recomp.RecompCli analyze "$ELF_HOST" "$BASE_HEX" "$OUT_HOST/functions.toml" >/dev/null
 "$JAVA" -cp "$CLASSES_HOST" org.t3brecomp.port.recomp.RecompCli entry "$ELF_HOST" "$BASE_HEX" | tr -d '\r' > "$OUT/entry.txt"
 
 grep '^entry=' "$REF_LAUNCH" | tr -d '\r' > "$OUT/ref_entry.txt"
@@ -96,6 +98,7 @@ compare_cmp() {
 
 compare_cmp "image.bin" "$OUT/image.bin" "$REF_IMAGE"
 compare_cmp "imports.toml" "$OUT/imports.toml" "$REF_IMPORTS"
+compare_cmp "functions.toml" "$OUT/functions.toml" "$REF_FUNCTIONS"
 compare_cmp "launch.cfg entry=" "$OUT/entry.txt" "$OUT/ref_entry.txt"
 
 echo "recomp_java ok"
