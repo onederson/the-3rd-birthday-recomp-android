@@ -18,6 +18,7 @@
 #include <errno.h>
 #include <sched.h>
 #include <signal.h>
+#include <ucontext.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -79,10 +80,25 @@ static int load_game(void) {
  * when it is inside the guest arena, the guest address, then re-raise with the default action so
  * Android still writes its tombstone. */
 static void crash_handler(int sig, siginfo_t *si, void *uc) {
-    (void)uc;
     const uint8_t *fa = (const uint8_t *)si->si_addr;
-    char line[256];
+    char line[512];
     int n = snprintf(line, sizeof(line), "HOST CRASH: signal %d at %p", sig, (const void *)fa);
+#if defined(__aarch64__)
+    {   /* where: the faulting pc and the caller (lr), as library + offset (addr2line) */
+        const ucontext_t *u = (const ucontext_t *)uc;
+        const uintptr_t at[2] = { (uintptr_t)u->uc_mcontext.pc, (uintptr_t)u->uc_mcontext.regs[30] };
+        for (int i = 0; i < 2; i++) {
+            Dl_info di;
+            if (dladdr((void *)at[i], &di) && di.dli_fname) {
+                const char *b = strrchr(di.dli_fname, '/');
+                n += snprintf(line + n, sizeof(line) - (size_t)n, " %s %s+0x%lx (%s)", i ? "lr" : "pc", b ? b + 1 : di.dli_fname,
+                              (unsigned long)(at[i] - (uintptr_t)di.dli_fbase), di.dli_sname ? di.dli_sname : "?");
+            } else n += snprintf(line + n, sizeof(line) - (size_t)n, " %s %p", i ? "lr" : "pc", (void *)at[i]);
+        }
+    }
+#else
+    (void)uc;
+#endif
     if (g_mem && fa >= g_mem - 0x04000000 && fa < g_mem + 0x04000000)
         n += snprintf(line + n, sizeof(line) - (size_t)n, " (guest 0x%08x)", (uint32_t)(fa - g_mem) + 0x08000000u);
     __android_log_write(ANDROID_LOG_FATAL, TAG, line);
