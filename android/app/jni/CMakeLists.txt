@@ -79,7 +79,7 @@ if(NOT GEN_SRCS)
 endif()
 add_library(game SHARED ${GEN_SRCS} "${RT}/game_glue.c" "${OUT}/mods_gen.c")
 target_include_directories(game PRIVATE "${RT}" "${RT}/platform" "${OUT}" "${OUT}/gen")
-target_compile_definitions(game PRIVATE SR_SDL3VK SR_GAME_DLL)
+target_compile_definitions(game PRIVATE SR_SDL3VK SR_GAME_DLL SR_NO_TRACE)   # no per-instruction debug hooks on the phone (recomp.h)
 # the generated chunks are huge (the Windows build uses -O1 for compile time); on a phone the game
 # code is a third of the frame, so T3B_GAME_OPT defaults to -O2. Sibling calls keep guest tail
 # calls flat; no strict aliasing for the generated memory accesses.

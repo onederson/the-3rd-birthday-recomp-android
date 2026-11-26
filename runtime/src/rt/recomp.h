@@ -171,12 +171,20 @@ extern int g_sr_dbg;
 #endif
 void sr_begin_dbg(const CpuState *s, uint32_t pc, uint32_t op);
 void sr_end_dbg(const CpuState *s, uint32_t mem_addr, int mem_size);
+#ifdef SR_NO_TRACE
+/* Game code built without the per-instruction hooks (the phone build): the two flag tests per
+ * guest instruction cut every function into tiny blocks around possible calls, which made the
+ * compile ~N times slower and kept the register file in memory. Tracing is then unavailable. */
+static inline void sr_begin(const CpuState *s, uint32_t pc, uint32_t op) { (void)s; (void)pc; (void)op; }
+static inline void sr_end(const CpuState *s, uint32_t mem_addr, int mem_size) { (void)s; (void)mem_addr; (void)mem_size; }
+#else
 static inline void sr_begin(const CpuState *s, uint32_t pc, uint32_t op) {
     if (__builtin_expect(g_sr_dbg, 0)) sr_begin_dbg(s, pc, op);
 }
 static inline void sr_end(const CpuState *s, uint32_t mem_addr, int mem_size) {
     if (__builtin_expect(g_sr_dbg, 0)) sr_end_dbg(s, mem_addr, mem_size);
 }
+#endif
 void sr_readwatch_set(uint32_t lo, uint32_t len);   /* SR_READWATCH debug: log loads from a range */
 
 /* HLE boundary marker used by the bring-up driver: a call to an unresolved import stop the

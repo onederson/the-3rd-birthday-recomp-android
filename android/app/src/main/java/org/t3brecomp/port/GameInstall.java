@@ -954,7 +954,7 @@ public final class GameInstall {
                             "-w",
                             "-std=gnu11",
                             "-DSR_SDL3VK",
-                            "-DSR_GAME_DLL",
+                            "-DSR_GAME_DLL", "-DSR_NO_TRACE",
                             "-include", incWinCompat,
                             incRt,
                             incPlatform,
