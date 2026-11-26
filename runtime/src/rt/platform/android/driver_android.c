@@ -42,7 +42,21 @@ static void fatal(const char *msg) {
 }
 
 static int load_game(void) {
-    void *m = dlopen("libgame.so", RTLD_NOW | RTLD_LOCAL);
+    /* Game code built on the phone (imported disc) lives in the app's private files dir; an APK
+     * built on a PC carries it as lib/libgame.so instead. */
+    void *m = NULL;
+    {
+        const char *in = SDL_GetAndroidInternalStoragePath();
+        char p[512];
+        if (in) {
+            snprintf(p, sizeof(p), "%s/game/libgame.so", in);
+            if (access(p, R_OK) == 0) {
+                m = dlopen(p, RTLD_NOW | RTLD_LOCAL);
+                fprintf(stderr, "game: %s %s%s\n", p, m ? "loaded" : "failed: ", m ? "" : dlerror());
+            }
+        }
+    }
+    if (!m) m = dlopen("libgame.so", RTLD_NOW | RTLD_LOCAL);
     if (!m) {
         char msg[512];
         snprintf(msg, sizeof(msg), "libgame.so could not be loaded:\n%s\n\nRebuild the APK from your disc image "
