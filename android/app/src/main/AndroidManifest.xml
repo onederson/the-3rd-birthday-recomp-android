@@ -13,6 +13,8 @@
          ("game default frame rate"), which blocked the 90/120/144 Hz modes -->
     <application
         android:label="The 3rd Birthday"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher"
         android:allowBackup="false"
         android:hardwareAccelerated="true"
         android:extractNativeLibs="false"
