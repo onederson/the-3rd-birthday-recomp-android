@@ -1209,9 +1209,12 @@ static uint32_t audio_output(CpuState *s, uint32_t ch, uint32_t buf, int voll, i
     /* Keep one host feeder block plus this buffer queued. The feeder takes whole blocks, so a
      * lead of just n (512 frames for this game's SAS mixer) let it grab half-written blocks:
      * a third of every block played as silence and the mixer ran at ~70% speed -- and the
-     * movie player, which paces itself on audio, played the opening movie at half speed. */
+     * movie player, which paces itself on audio, played the opening movie at half speed.
+     * A second block of lead (~23 ms) absorbs the game-thread stalls on GPU fences at high
+     * internal resolutions (Android 3x/4x at 144 Hz): with one block, a 35+ ms stall left the
+     * feeder a short block now and then, heard as a click. */
     extern int sr_audio_block_frames(void);
-    const int lead = (int)n + sr_audio_block_frames();
+    const int lead = (int)n + 2 * sr_audio_block_frames();
     while ((q = sr_audio_queued((int)ch)) > lead)
         sched_delay_current((uint32_t)(q - lead) * 1000000u / 44100u);
     return n;
