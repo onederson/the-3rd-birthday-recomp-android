@@ -1,9 +1,6 @@
 # the-3rd-birthday-recomp-android
 
-Android port of the 3rd Birthday static recompilation.
-
-> **Credits & Upstream**
-> This repository is based on (and keeps the full history of) [BasedYuki/the-3rd-birthday-recomp](https://github.com/BasedYuki/the-3rd-birthday-recomp). All static recompilation, runtime, and renderer foundations come from the original project; this repository adds the Android (`arm64-v8a`) port. Licensed under **GPL-2.0-or-later** (inherited from upstream).
+Native Android (`arm64-v8a`) build of *The 3rd Birthday* through static recompilation, with a Vulkan renderer tuned for phones.
 
 ## Legal Notice
 
@@ -73,11 +70,9 @@ Tested on a **Moto G200** (Snapdragon 888 / Adreno 660, 144 Hz display) with GPU
 
 ## Credits & License
 
-- Original static recompilation, runtime, and Vulkan renderer: [BasedYuki/the-3rd-birthday-recomp](https://github.com/BasedYuki/the-3rd-birthday-recomp)
 - Android port: [onederson](https://github.com/onederson)
-- License: **GPL-2.0-or-later** (see `runtime/LICENSE`)
-- The original PC (Windows) README is kept at [`docs/README_PC.md`](docs/README_PC.md).
+- Built on the static recompiler by BasedYuki. License: **GPL-2.0-or-later** (see `runtime/LICENSE`).
 
 ## Português (resumo)
 
-Este repositório é um port para Android (`arm64-v8a`) da recompilação estática de *The 3rd Birthday* (`ULUS10567`), baseado em [BasedYuki/the-3rd-birthday-recomp](https://github.com/BasedYuki/the-3rd-birthday-recomp) sob licença **GPL-2.0-or-later**. Nenhum arquivo ou código da Square Enix está incluído: você precisa da sua própria cópia (UMD/ISO), e traduções feitas por fãs (como PT-BR, que altera apenas o `3rd.pkg`) funcionam normalmente. O port traz resolução interna de 1x a 4x ao vivo, até 144 FPS, otimizações Vulkan para Android, áudio via SDL3/AAudio, controles por toque com editor de layout, suporte a controle físico e menu de ajustes nativo pelo botão Voltar. Para compilar no Windows, use `scripts/build.sh` e `scripts/android_build.ps1 -Install -PushIso`.
+Este repositório é um port para Android (`arm64-v8a`) da recompilação estática de *The 3rd Birthday* (`ULUS10567`), sob licença **GPL-2.0-or-later**. Nenhum arquivo ou código da Square Enix está incluído: você precisa da sua própria cópia (UMD/ISO), e traduções feitas por fãs (como PT-BR, que altera apenas o `3rd.pkg`) funcionam normalmente. O port traz resolução interna de 1x a 4x ao vivo, até 144 FPS, otimizações Vulkan para Android, áudio via SDL3/AAudio, controles por toque com editor de layout, suporte a controle físico e menu de ajustes nativo pelo botão Voltar. Para compilar no Windows, use `scripts/build.sh` e `scripts/android_build.ps1 -Install -PushIso`.
