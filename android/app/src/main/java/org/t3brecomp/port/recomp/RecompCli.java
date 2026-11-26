@@ -1,5 +1,7 @@
 package org.t3brecomp.port.recomp;
 
+import java.io.IOException;
+import java.io.InterruptedIOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -12,7 +14,100 @@ import java.util.Set;
  * Command-line entry point for the Java recompilation pipeline.
  */
 public final class RecompCli {
+    public interface ProgressListener {
+        void onProgress(float fraction, String stage);
+    }
+
+    public static final class AllResult {
+        public final int emittedCount;
+        public final int totalCount;
+        public final int chunkCount;
+
+        public AllResult(int emittedCount, int totalCount, int chunkCount) {
+            this.emittedCount = emittedCount;
+            this.totalCount = totalCount;
+            this.chunkCount = chunkCount;
+        }
+    }
+
     private RecompCli() {
+    }
+
+    public static AllResult runAll(
+            Path elfPath,
+            long base,
+            Path hooksPath,
+            Path outDir,
+            ProgressListener progress) throws IOException {
+        Files.createDirectories(outDir);
+        report(progress, 0.00f, "image");
+
+        Elf elf = new Elf(elfPath, base);
+        if (elf.reloc != null) {
+            elf.reloc.writeImage(outDir.resolve("image.bin"));
+        } else {
+            PrxLoad prx = new PrxLoad(new Elf(elfPath, null), base);
+            prx.relocate();
+            prx.writeImage(outDir.resolve("image.bin"));
+        }
+        checkCancelled();
+        report(progress, 0.10f, "imports");
+
+        NavigableMap<Long, Imports.ImportEntry> stubs = Imports.parseImports(elf);
+        Imports.writeToml(stubs, outDir.resolve("imports.toml"));
+        checkCancelled();
+        report(progress, 0.18f, "analyze");
+
+        Analyze.AnalysisResult analysis = Analyze.analyze(elf);
+        Analyze.Model model = Analyze.buildModel(elf, analysis.functions);
+        Analyze.emitToml(model, outDir.resolve("functions.toml"));
+        checkCancelled();
+
+        Set<Long> funcAddrs = new HashSet<>(model.functions.size() * 2);
+        for (Analyze.FunctionEntry fn : model.functions) {
+            if ("function".equals(fn.kind())) {
+                funcAddrs.add(fn.addr());
+            }
+        }
+
+        Codegen.HooksConfig hooksCfg = Codegen.parseHooksFile(hooksPath);
+        Path recompPath = outDir.resolve("recomp.c");
+        report(progress, 0.35f, "codegen");
+        Codegen.Result cgRes;
+        SplitRecomp.SplitResult spRes;
+        try {
+            cgRes = Codegen.generate(elf, funcAddrs, hooksCfg, recompPath,
+                    progress == null ? null : (done, total) -> {
+                        float f = total > 0 ? ((float) done / (float) total) : 1.0f;
+                        report(progress, 0.35f + 0.50f * f, "codegen");
+                    });
+            checkCancelled();
+            report(progress, 0.85f, "split");
+            spRes = SplitRecomp.split(recompPath, outDir.resolve("gen"));
+        } finally {
+            Files.deleteIfExists(recompPath);
+        }
+        checkCancelled();
+        report(progress, 0.97f, "entry");
+
+        long entry = LaunchEntry.computeEntry(elf, base);
+        Files.write(outDir.resolve("launch_entry.txt"),
+                (LaunchEntry.formatEntryLine(entry) + "\n").getBytes(StandardCharsets.US_ASCII));
+        report(progress, 1.00f, "done");
+
+        return new AllResult(cgRes.emittedCount, cgRes.totalCount, spRes.chunkCount);
+    }
+
+    private static void report(ProgressListener progress, float fraction, String stage) {
+        if (progress != null) {
+            progress.onProgress(fraction, stage);
+        }
+    }
+
+    private static void checkCancelled() throws InterruptedIOException {
+        if (Thread.currentThread().isInterrupted()) {
+            throw new InterruptedIOException("recomp cancelled");
+        }
     }
 
     public static void main(String[] args) {
@@ -128,43 +223,9 @@ public final class RecompCli {
                 long base = parseHex32(args[2]);
                 Path hooksPath = Paths.get(args[3]);
                 Path outDir = Paths.get(args[4]);
-                Files.createDirectories(outDir);
-
-                Elf elf = new Elf(elfPath, base);
-                if (elf.reloc != null) {
-                    elf.reloc.writeImage(outDir.resolve("image.bin"));
-                } else {
-                    PrxLoad prx = new PrxLoad(new Elf(elfPath, null), base);
-                    prx.relocate();
-                    prx.writeImage(outDir.resolve("image.bin"));
-                }
-
-                NavigableMap<Long, Imports.ImportEntry> stubs = Imports.parseImports(elf);
-                Imports.writeToml(stubs, outDir.resolve("imports.toml"));
-
-                Analyze.AnalysisResult analysis = Analyze.analyze(elf);
-                Analyze.Model model = Analyze.buildModel(elf, analysis.functions);
-                Analyze.emitToml(model, outDir.resolve("functions.toml"));
-
-                Set<Long> funcAddrs = new HashSet<>(model.functions.size() * 2);
-                for (Analyze.FunctionEntry fn : model.functions) {
-                    if ("function".equals(fn.kind())) {
-                        funcAddrs.add(fn.addr());
-                    }
-                }
-
-                Codegen.HooksConfig hooksCfg = Codegen.parseHooksFile(hooksPath);
-                Path recompPath = outDir.resolve("recomp.c");
-                Codegen.Result cgRes = Codegen.generate(elf, funcAddrs, hooksCfg, recompPath);
-                SplitRecomp.SplitResult spRes = SplitRecomp.split(recompPath, outDir.resolve("gen"));
-                Files.deleteIfExists(recompPath);
-
-                long entry = LaunchEntry.computeEntry(elf, base);
-                Files.write(outDir.resolve("launch_entry.txt"),
-                        (LaunchEntry.formatEntryLine(entry) + "\n").getBytes(StandardCharsets.US_ASCII));
-
+                AllResult res = runAll(elfPath, base, hooksPath, outDir, null);
                 System.out.printf("all: %d/%d functions -> %d chunks + tail in %s%n",
-                        cgRes.emittedCount, cgRes.totalCount, spRes.chunkCount, outDir.resolve("gen"));
+                        res.emittedCount, res.totalCount, res.chunkCount, outDir.resolve("gen"));
                 return 0;
             }
             default:

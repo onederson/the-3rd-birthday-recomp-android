@@ -219,13 +219,17 @@ public final class Codegen {
         return out;
     }
 
+    public interface ProgressListener {
+        void onProgress(int done, int total);
+    }
+
     public static Result generate(
             Elf elf,
             Path tomlPath,
             HooksConfig hooksCfg,
             Path outCPath) throws IOException {
         Set<Long> rawKnown = loadFunctionAddrsFromToml(tomlPath);
-        return generate(elf, rawKnown, hooksCfg, outCPath);
+        return generate(elf, rawKnown, hooksCfg, outCPath, null);
     }
 
     public static Result generate(
@@ -233,6 +237,15 @@ public final class Codegen {
             Set<Long> rawKnown,
             HooksConfig hooksCfg,
             Path outCPath) throws IOException {
+        return generate(elf, rawKnown, hooksCfg, outCPath, null);
+    }
+
+    public static Result generate(
+            Elf elf,
+            Set<Long> rawKnown,
+            HooksConfig hooksCfg,
+            Path outCPath,
+            ProgressListener progress) throws IOException {
         Path parent = outCPath.toAbsolutePath().getParent();
         if (parent != null) {
             Files.createDirectories(parent);
@@ -300,7 +313,12 @@ public final class Codegen {
             Deque<Long> stack = new ArrayDeque<>();
             StringBuilder fnBuf = new StringBuilder(4096);
 
+            int fnDone = 0;
+            int fnTotal = sortedKnown.size();
             for (Long aObj : sortedKnown) {
+                if (Thread.currentThread().isInterrupted()) {
+                    throw new java.io.InterruptedIOException("codegen cancelled");
+                }
                 long a = aObj;
                 boolean isStubAddr = stub != null
                         ? (a >= stub.addr && a < stub.addr + stub.size)
@@ -346,6 +364,10 @@ public final class Codegen {
                     }
                     emitted.add(a);
                     flushIfLarge(w, buf);
+                    fnDone++;
+                    if (progress != null && (fnDone == fnTotal || (fnDone & 63) == 0)) {
+                        progress.onProgress(fnDone, fnTotal);
+                    }
                     continue;
                 }
 
@@ -369,6 +391,10 @@ public final class Codegen {
                     System.err.println("skip 0x" + hex8(a) + ": " + e.getMessage());
                 }
                 flushIfLarge(w, buf);
+                fnDone++;
+                if (progress != null && (fnDone == fnTotal || (fnDone & 63) == 0)) {
+                    progress.onProgress(fnDone, fnTotal);
+                }
             }
 
             buf.append("void sr_register_all(void) {\n");

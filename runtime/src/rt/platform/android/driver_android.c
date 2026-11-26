@@ -250,6 +250,21 @@ static int find_iso(char *out, size_t cap) {
     return found;
 }
 
+static void *read_abs_file(const char *path, size_t *out_len) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
+    long sz = ftell(f);
+    if (sz <= 0 || fseek(f, 0, SEEK_SET) != 0) { fclose(f); return NULL; }
+    uint8_t *buf = (uint8_t *)SDL_malloc((size_t)sz + 1);
+    if (!buf) { fclose(f); return NULL; }
+    if (fread(buf, 1, (size_t)sz, f) != (size_t)sz) { SDL_free(buf); fclose(f); return NULL; }
+    fclose(f);
+    buf[sz] = 0;
+    if (out_len) *out_len = (size_t)sz;
+    return buf;
+}
+
 int main(int argc, char **argv) {
     (void)argc; (void)argv;
     const char *dir = SDL_GetAndroidExternalStoragePath();
@@ -290,21 +305,43 @@ int main(int argc, char **argv) {
     setenv("PSP_ISO", iso, 1);
     __android_log_print(ANDROID_LOG_INFO, TAG, "disc image: %s", iso);
 
-    /* image.bin: the game program, relocated to GAME_BASE at build time (tools/prxload.py) */
+    /* image.bin: on -Publish builds, loaded from <filesDir>/game/ (built on the phone);
+     * on PC builds, loaded from APK assets together with launch_apk.cfg. */
     size_t len = 0;
-    uint8_t *img = (uint8_t *)SDL_LoadFile("image.bin", &len);
-    if (!img) { fatal("image.bin is missing."); return 1; }
+    uint8_t *img = NULL;
     uint32_t entry = 0;
-    {   /* the entry point is written next to the APK assets list: entry=<hex> in launch.cfg in assets */
-        size_t cl = 0;
-        char *cfg = (char *)SDL_LoadFile("launch_apk.cfg", &cl);
-        if (cfg) {
-            char *p = strstr(cfg, "entry=");
-            if (p) entry = (uint32_t)strtoul(p + 6, NULL, 16);
-            SDL_free(cfg);
+    const char *in_dir = SDL_GetAndroidInternalStoragePath();
+    if (in_dir) {
+        char img_path[512], entry_path[512];
+        snprintf(img_path, sizeof(img_path), "%s/game/image.bin", in_dir);
+        snprintf(entry_path, sizeof(entry_path), "%s/game/launch_entry.txt", in_dir);
+        if (access(img_path, R_OK) == 0 && access(entry_path, R_OK) == 0) {
+            img = (uint8_t *)read_abs_file(img_path, &len);
+            if (!img) { fatal("Could not read game/image.bin."); return 1; }
+            char *cfg = (char *)read_abs_file(entry_path, NULL);
+            if (cfg) {
+                char *p = strstr(cfg, "entry=");
+                if (p) entry = (uint32_t)strtoul(p + 6, NULL, 16);
+                SDL_free(cfg);
+            }
+            if (!entry) { SDL_free(img); fatal("game/launch_entry.txt is invalid."); return 1; }
+            __android_log_print(ANDROID_LOG_INFO, TAG, "loaded installed image from %s/game", in_dir);
         }
     }
-    if (!entry) { fatal("launch_apk.cfg (entry point) is missing from the APK."); return 1; }
+    if (!img) {
+        img = (uint8_t *)SDL_LoadFile("image.bin", &len);
+        if (!img) { fatal("image.bin is missing."); return 1; }
+        {   /* the entry point is written next to the APK assets list: entry=<hex> in launch.cfg in assets */
+            size_t cl = 0;
+            char *cfg = (char *)SDL_LoadFile("launch_apk.cfg", &cl);
+            if (cfg) {
+                char *p = strstr(cfg, "entry=");
+                if (p) entry = (uint32_t)strtoul(p + 6, NULL, 16);
+                SDL_free(cfg);
+            }
+        }
+        if (!entry) { SDL_free(img); fatal("launch_apk.cfg (entry point) is missing from the APK."); return 1; }
+    }
     sr_mem_init();
     sr_load_segment(GAME_BASE, img, (uint32_t)len);
     SDL_free(img);
