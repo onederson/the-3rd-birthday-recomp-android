@@ -76,6 +76,7 @@ Tested on a **Moto G200** (Snapdragon 888 / Adreno 660, 144 Hz display) with GPU
 - Original static recompilation, runtime, and Vulkan renderer: [BasedYuki/the-3rd-birthday-recomp](https://github.com/BasedYuki/the-3rd-birthday-recomp)
 - Android port: [onederson](https://github.com/onederson)
 - License: **GPL-2.0-or-later** (see `runtime/LICENSE`)
+- The original PC (Windows) README is kept at [`docs/README_PC.md`](docs/README_PC.md).
 
 ## Português (resumo)
 
