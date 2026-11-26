@@ -17,7 +17,7 @@
         android:roundIcon="@mipmap/ic_launcher"
         android:allowBackup="false"
         android:hardwareAccelerated="true"
-        android:extractNativeLibs="false"
+        android:extractNativeLibs="${extractNative}"
         android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
         <!-- lets simpleperf / Android Studio profile the release build (no debugger) -->
         <profileable android:shell="true" />

@@ -6,6 +6,9 @@ plugins {
 // build/<game>/ (scripts/android_build.ps1 prepares them from your own disc image).
 def t3bRoot = file("${rootDir}/..").canonicalPath
 def t3bGame = project.findProperty('t3bGame') ?: 'ULUS10567'
+// -Pt3bPublish=true: publishable APK without any game code (the phone builds it from the player's
+// disc); carries the zig compiler as lib/arm64-v8a/libzig.so, which must be extracted to run.
+def t3bPublish = (project.findProperty('t3bPublish') ?: 'false').toString().toBoolean()
 
 android {
     namespace = 'org.t3brecomp.port'
@@ -19,14 +22,15 @@ android {
         versionCode = 1
         versionName = file("${t3bRoot}/VERSION").text.trim() + '-android'
         ndk { abiFilters 'arm64-v8a' }
+        manifestPlaceholders = [extractNative: t3bPublish ? 'true' : 'false']
         externalNativeBuild {
             cmake {
-                arguments "-DT3B_ROOT=${t3bRoot}", "-DT3B_GAME=${t3bGame}",
+                arguments "-DT3B_ROOT=${t3bRoot}", "-DT3B_GAME=${t3bGame}", "-DT3B_NO_GAME=${t3bPublish ? 'ON' : 'OFF'}",
                           '-DANDROID_STL=c++_static', '-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON',
                           // cap native compile jobs (the generated chunks are large; t3bJobs=N overrides)
                           "-DCMAKE_JOB_POOLS=t3b=${project.findProperty('t3bJobs') ?: 3}",
                           '-DCMAKE_JOB_POOL_COMPILE=t3b', '-DCMAKE_JOB_POOL_LINK=t3b'
-                targets 'main', 'game', 'SDL3-shared'
+                targets(*(t3bPublish ? ['main', 'SDL3-shared'] : ['main', 'game', 'SDL3-shared']))
             }
         }
     }
@@ -45,13 +49,14 @@ android {
     sourceSets {
         main {
             java.srcDirs += "${t3bRoot}/android/deps/SDL3-3.4.20/android-project/app/src/main/java"
-            assets.srcDirs += "${t3bRoot}/build/${t3bGame}/apk_assets"
+            assets.srcDirs += (t3bPublish ? "${t3bRoot}/build/${t3bGame}/apk_assets_publish" : "${t3bRoot}/build/${t3bGame}/apk_assets")
+            if (t3bPublish) jniLibs.srcDirs += "${t3bRoot}/build/${t3bGame}/jnilibs_publish"
         }
     }
     packaging {
-        jniLibs { useLegacyPackaging = false }
+        jniLibs { useLegacyPackaging = t3bPublish }
     }
     androidResources {
-        noCompress += ['bin', 'dat', 'pgf']
+        noCompress += ['bin', 'dat', 'pgf', 'zip']
     }
 }

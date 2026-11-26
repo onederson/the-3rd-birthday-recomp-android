@@ -68,6 +68,10 @@ target_link_libraries(main PRIVATE SDL3::SDL3-shared vulkan android log mediandk
 target_link_options(main PRIVATE "-Wl,-z,max-page-size=16384")
 
 # ---- libgame.so: the recompiled game code + glue + code mods ----
+# T3B_NO_GAME=ON (publishable APK, scripts/android_build.ps1 -Publish): no game code in the APK;
+# the phone builds libgame.so itself from the player's disc (ImportActivity).
+option(T3B_NO_GAME "build the APK without the game code" OFF)
+if(NOT T3B_NO_GAME)
 file(GLOB GEN_SRCS "${OUT}/gen/recomp_*.c")
 if(NOT GEN_SRCS)
     message(FATAL_ERROR "No generated game code in ${OUT}/gen. Run scripts/android_build.ps1 "
@@ -83,3 +87,4 @@ set(T3B_GAME_OPT "-O2" CACHE STRING "optimization level of the generated game co
 target_compile_options(game PRIVATE ${T3B_GAME_OPT} -fno-strict-aliasing -foptimize-sibling-calls -fno-math-errno -w -std=gnu11
                        -include "${RT}/platform/win_compat.h")
 target_link_options(game PRIVATE "-Wl,-z,max-page-size=16384")
+endif()
