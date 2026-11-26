@@ -532,6 +532,52 @@ static uint32_t fb_pack(uint32_t px, uint32_t fmt) {
 
 /* ---- pipelines ------------------------------------------------------------------------ */
 
+/* Pipelines compiled in earlier sessions (pipelines.bin in the data directory): a variant seen
+ * before is ready at once instead of compiling on first use (a hitch the first time an effect
+ * shows up). Data from another GPU/driver is dropped (header check). Saved by stats_tick when
+ * new pipelines appeared (temp file + rename) and at shutdown. */
+static VkPipelineCache s_pcache = VK_NULL_HANDLE;
+static int s_pcache_dirty = 0;
+static void pcache_load(void) {
+    void *buf = NULL; size_t n = 0;
+    FILE *f = fopen("pipelines.bin", "rb");
+    if (f) {
+        fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
+        if (sz > 32 && sz < (64L << 20) && (buf = malloc((size_t)sz)) != NULL && fread(buf, 1, (size_t)sz, f) == (size_t)sz) n = (size_t)sz;
+        fclose(f);
+    }
+    if (n) {
+        VkPhysicalDeviceProperties pp; vkGetPhysicalDeviceProperties(s_pdev, &pp);
+        const uint32_t *h = (const uint32_t *)buf;
+        if (h[1] != VK_PIPELINE_CACHE_HEADER_VERSION_ONE || h[2] != pp.vendorID || h[3] != pp.deviceID ||
+            memcmp(&h[4], pp.pipelineCacheUUID, VK_UUID_SIZE)) n = 0;
+    }
+    VkPipelineCacheCreateInfo ci = { VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO };
+    ci.initialDataSize = n; ci.pInitialData = n ? buf : NULL;
+    if (vkCreatePipelineCache(s_dev, &ci, NULL, &s_pcache) != VK_SUCCESS) {
+        ci.initialDataSize = 0; ci.pInitialData = NULL; n = 0;
+        if (vkCreatePipelineCache(s_dev, &ci, NULL, &s_pcache) != VK_SUCCESS) s_pcache = VK_NULL_HANDLE;
+    }
+    fprintf(stderr, "gegpu: pipeline cache %s (%zu bytes)\n", n ? "loaded" : "empty", n);
+    free(buf);
+}
+static void pcache_save(void) {
+    if (!s_pcache || !s_pcache_dirty) return;
+    s_pcache_dirty = 0;
+    size_t n = 0;
+    if (vkGetPipelineCacheData(s_dev, s_pcache, &n, NULL) != VK_SUCCESS || !n) return;
+    void *buf = malloc(n);
+    if (!buf) return;
+    if (vkGetPipelineCacheData(s_dev, s_pcache, &n, buf) == VK_SUCCESS) {
+        FILE *f = fopen("pipelines.bin.tmp", "wb");
+        if (f) {
+            const int ok = fwrite(buf, 1, n, f) == n;
+            if (fclose(f) == 0 && ok) { remove("pipelines.bin"); rename("pipelines.bin.tmp", "pipelines.bin"); }
+        }
+    }
+    free(buf);
+}
+
 static VkPipeline pipe_create(const PipeKey *k) {
     VkPipelineShaderStageCreateInfo st[2] = {
         { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO },
@@ -611,8 +657,14 @@ static VkPipeline pipe_create(const PipeKey *k) {
     pci.layout = s_playout; pci.renderPass = s_rp;
 
     VkPipeline p = VK_NULL_HANDLE;
-    VkResult r = vkCreateGraphicsPipelines(s_dev, VK_NULL_HANDLE, 1, &pci, NULL, &p);
+    const uint64_t t0 = now_us();
+    VkResult r = vkCreateGraphicsPipelines(s_dev, s_pcache, 1, &pci, NULL, &p);
     if (r != VK_SUCCESS) fprintf(stderr, "gegpu: pipeline create failed: %d\n", (int)r);
+    else {
+        s_pcache_dirty = 1;
+        static int nlog = 0;   /* how long a variant took (cache hit: well under 1 ms) */
+        if (nlog++ < 60) fprintf(stderr, "gegpu: pipeline %d spec %x tf %d: %.1f ms\n", s_pipe_n, k->spec, k->tfunc, (now_us() - t0) / 1000.0);
+    }
     return p;
 }
 
@@ -880,6 +932,7 @@ static void stats_tick(void) {
     unsigned long now = (unsigned long)(now_us() / 1000u);   /* not clock(): CPU time off Windows */
     if (now - last_ms < 5000) return;
     last_ms = now;
+    pcache_save();
     fprintf(stderr, "GEGPU stats: submits=%lu tris=%lu spr=%lu lines=%lu rtt=%lu snap=%lu "
             "present[gpu=%lu cpu=%lu] upload=%lu readback=%lu texup=%lu dirty=%lu xferblit=%lu depal=%lu interp=%lu/%lu pipes=%d texs=%d\n",
             s_cnt_submit, s_cnt_tri, s_cnt_spr, s_cnt_line, s_cnt_rtt, s_cnt_snap,
@@ -3052,6 +3105,7 @@ int gegpu_init(void) {
     if (sdl3vk_dual_src) { smc.codeSize = sizeof(k_frag_dual_spv); smc.pCode = k_frag_dual_spv; }
     else { smc.codeSize = sizeof(k_frag_spv); smc.pCode = k_frag_spv; }
     VKC(vkCreateShaderModule(s_dev, &smc, NULL, &s_fs));
+    pcache_load();
 
     /* shared clamp samplers (render-target sampling + snapshot) */
     {
@@ -3129,5 +3183,6 @@ void gegpu_shutdown(void) {
     ge_set_gpu_hooks(NULL);
     s_ready = 0;
     { sdl3vk_qlock(); vkDeviceWaitIdle(s_dev); sdl3vk_qunlock(); }
+    pcache_save();
     /* process exit follows immediately; Vulkan objects die with the device */
 }
