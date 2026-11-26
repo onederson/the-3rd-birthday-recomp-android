@@ -81,6 +81,12 @@ static const uint32_t k_frag_spv[] =
 static const uint32_t k_frag_dual_spv[] =   /* + the dual-source blend output (sdl3vk_dual_src) */
 #include "psp_frag_dual.inc"
 ;
+static const uint32_t k_gr_vert_spv[] =     /* glow buffer resolve (glow_resolve) */
+#include "glow_resolve_vert.inc"
+;
+static const uint32_t k_gr_frag_spv[] =
+#include "glow_resolve_frag.inc"
+;
 
 /* ---- captured vertex (must match psp.vert input layout) ------------------------------ */
 typedef struct { float x, y, z, rw, u, v, fog; uint32_t rgba;
@@ -102,9 +108,13 @@ typedef struct {
 } PipeKey;
 /* SR_CTRL "spec 0": every pipeline gets the full shader (A/B of the specialization, live) */
 volatile int g_spec_off = 0;
-/* glow buffer reads: palette reads per 1x block (1: the block's centre, 4: four-point average).
- * SR_CTRL "glowtaps 1|4" (A/B, live) */
-volatile int g_glow_taps = 1;
+/* glow buffer reads: 5 (default) resolve it once into a 1x RGBA image read with plain bilinear
+ * filtering (glow_resolve); 1 one palette read per 1x block in the composite's shader; 4 the old
+ * four-point average. SR_CTRL "glowtaps 1|4|5" (A/B, live) */
+volatile int g_glow_taps = 5;
+#define GR_W 512                           /* glow resolve image: 1x, a PSP texture at most */
+#define GR_H 512
+static int s_gr_inuse = 0;                 /* pending batches sample the resolve image (glow_resolve) */
 
 typedef struct {
     PipeKey key;
@@ -270,8 +280,8 @@ typedef struct {
     FiSlot h[FI_HASH];
     FiOcc  o[FI_HASH];
 } FiFrame;
-enum { FI_OP_RENDER, FI_OP_SNAP };
-typedef struct { int type, tgt; uint32_t b0, nb; } FiOp;   /* FI_OP_SNAP: b0 x nb = copied extent */
+enum { FI_OP_RENDER, FI_OP_SNAP, FI_OP_GLOWRES };
+typedef struct { int type, tgt; uint32_t b0, nb; } FiOp;   /* FI_OP_SNAP/GLOWRES: b0 x nb = extent */
 
 static int      s_fi_on = 0;               /* interpolation enabled (graphics.cfg / SR_INTERP) */
 static int      s_fi_mem = 0;              /* recording buffers allocated */
@@ -282,6 +292,7 @@ static int      s_fi_ok = 0;               /* the frame being recorded can be re
 static int      s_fi_prev_ok = 0;          /* the previous frame's draw table is usable */
 static int32_t  s_fi_draw = -1;            /* draw id for batches appended now */
 static FiOp     s_fi_ops[FI_MAX_OPS];  static int s_fi_nops = 0;
+static PushPC   s_fi_oppc[FI_MAX_OPS];     /* FI_OP_GLOWRES: the resolve's palette state */
 static Batch   *s_fi_b;                    /* FI_MAX_BATCH batches logged this frame */
 static uint32_t s_fi_nb = 0;
 static unsigned long s_cnt_interp = 0, s_cnt_interp_skip = 0;
@@ -703,6 +714,7 @@ static uint32_t s_flushgen = 1;            /* bumped per submit: invalidates sta
 
 static void batches_reset(void) {
     s_nbatch = 0;            /* s_nverts keeps growing: the vertex buffer is a ring (ensure_room) */
+    s_gr_inuse = 0;
     s_flushgen++;
     for (int i = 0; i < s_tex_n; i++) s_tex[i].pending = 0;
 }
@@ -1671,6 +1683,103 @@ static int map_factor(uint32_t f, int src_side, uint32_t fixed, int *need_const,
     }
 }
 
+/* ---- glow buffer resolve ------------------------------------------------------------------
+ * The game composites its glow buffer (a 128x64 4444 target read through a CLUT16 palette) over
+ * the whole screen. Read in the composite's shader, every screen pixel did four palette reads of
+ * the upscaled target: at 3x that one draw cost about a third of the GPU. glow_resolve turns the
+ * buffer into a 1x RGBA image first (shaders/glow_resolve.frag: the palette entry at each 1x
+ * block's centre, what the one-point read computed), and the composite samples that with plain
+ * bilinear filtering. Interpolated replays re-resolve from the replayed buffer (FI_OP_GLOWRES). */
+static VkImage s_gr_img; static VkDeviceMemory s_gr_mem; static VkImageView s_gr_view;
+static VkDescriptorSet s_gr_set;
+static VkRenderPass s_gr_rp; static VkFramebuffer s_gr_fb; static VkPipeline s_gr_pipe;
+static int s_gr_ok = 0;
+
+
+static void glow_resolve_init(void) {
+    if (!make_image(GR_W, GR_H, VK_FORMAT_R8G8B8A8_UNORM,
+                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, &s_gr_img, &s_gr_mem)) return;
+    if (!make_view(s_gr_img, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, &s_gr_view)) return;
+    if (!(s_gr_set = make_descriptor(s_gr_view, s_smp_l, s_dpool_fix))) return;
+
+    VkAttachmentDescription at = {0};
+    at.format = VK_FORMAT_R8G8B8A8_UNORM; at.samples = VK_SAMPLE_COUNT_1_BIT;
+    at.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; at.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    at.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; at.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    at.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED; at.finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    VkAttachmentReference cref = { 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+    VkSubpassDescription sub = {0};
+    sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    sub.colorAttachmentCount = 1; sub.pColorAttachments = &cref;
+    VkRenderPassCreateInfo rpc = { VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO };
+    rpc.attachmentCount = 1; rpc.pAttachments = &at; rpc.subpassCount = 1; rpc.pSubpasses = &sub;
+    if (vkCreateRenderPass(s_dev, &rpc, NULL, &s_gr_rp) != VK_SUCCESS) return;
+    VkFramebufferCreateInfo fbc = { VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO };
+    fbc.renderPass = s_gr_rp; fbc.attachmentCount = 1; fbc.pAttachments = &s_gr_view;
+    fbc.width = GR_W; fbc.height = GR_H; fbc.layers = 1;
+    if (vkCreateFramebuffer(s_dev, &fbc, NULL, &s_gr_fb) != VK_SUCCESS) return;
+
+    VkShaderModule vs = VK_NULL_HANDLE, fs = VK_NULL_HANDLE;
+    VkShaderModuleCreateInfo smc = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
+    smc.codeSize = sizeof(k_gr_vert_spv); smc.pCode = k_gr_vert_spv;
+    if (vkCreateShaderModule(s_dev, &smc, NULL, &vs) != VK_SUCCESS) return;
+    smc.codeSize = sizeof(k_gr_frag_spv); smc.pCode = k_gr_frag_spv;
+    if (vkCreateShaderModule(s_dev, &smc, NULL, &fs) != VK_SUCCESS) { vkDestroyShaderModule(s_dev, vs, NULL); return; }
+    VkPipelineShaderStageCreateInfo st[2] = {
+        { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO },
+        { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO },
+    };
+    st[0].stage = VK_SHADER_STAGE_VERTEX_BIT;   st[0].module = vs; st[0].pName = "main";
+    st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT; st[1].module = fs; st[1].pName = "main";
+    VkPipelineVertexInputStateCreateInfo vi = { VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
+    VkPipelineInputAssemblyStateCreateInfo ia = { VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO };
+    ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkPipelineViewportStateCreateInfo vp = { VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO };
+    vp.viewportCount = 1; vp.scissorCount = 1;
+    VkPipelineRasterizationStateCreateInfo rs = { VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO };
+    rs.polygonMode = VK_POLYGON_MODE_FILL; rs.cullMode = VK_CULL_MODE_NONE;
+    rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE; rs.lineWidth = 1.0f;
+    VkPipelineMultisampleStateCreateInfo ms = { VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO };
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineColorBlendAttachmentState cba = {0};
+    cba.colorWriteMask = 0xF;
+    VkPipelineColorBlendStateCreateInfo cb = { VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO };
+    cb.attachmentCount = 1; cb.pAttachments = &cba;
+    VkDynamicState dyn[2] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+    VkPipelineDynamicStateCreateInfo dn = { VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO };
+    dn.dynamicStateCount = 2; dn.pDynamicStates = dyn;
+    VkGraphicsPipelineCreateInfo pci = { VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO };
+    pci.stageCount = 2; pci.pStages = st;
+    pci.pVertexInputState = &vi; pci.pInputAssemblyState = &ia; pci.pViewportState = &vp;
+    pci.pRasterizationState = &rs; pci.pMultisampleState = &ms; pci.pColorBlendState = &cb;
+    pci.pDynamicState = &dn; pci.layout = s_playout; pci.renderPass = s_gr_rp;
+    const VkResult r = vkCreateGraphicsPipelines(s_dev, s_pcache, 1, &pci, NULL, &s_gr_pipe);
+    vkDestroyShaderModule(s_dev, vs, NULL); vkDestroyShaderModule(s_dev, fs, NULL);
+    if (r != VK_SUCCESS) { fprintf(stderr, "gegpu: glow resolve pipeline failed: %d\n", (int)r); return; }
+    s_gr_ok = 1;
+}
+
+/* Record the resolve of `src` (its 1x texels 0..w-1 x 0..h-1, palette state in pc) into the
+ * resolve image. Leaves the resolve image SHADER_READ_ONLY. */
+static void glow_resolve_record(VkCommandBuffer cmd, VkImage src, VkImageLayout *src_layout,
+                                VkDescriptorSet src_set, const PushPC *pc, uint32_t w, uint32_t h) {
+    to_layout(cmd, src, VK_IMAGE_ASPECT_COLOR_BIT, src_layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    pass_barrier(cmd);
+    VkRenderPassBeginInfo rbi = { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
+    rbi.renderPass = s_gr_rp; rbi.framebuffer = s_gr_fb;
+    rbi.renderArea.extent.width = w; rbi.renderArea.extent.height = h;
+    vkCmdBeginRenderPass(cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+    VkViewport v = { 0, 0, (float)w, (float)h, 0.0f, 1.0f };
+    vkCmdSetViewport(cmd, 0, 1, &v);
+    vkCmdSetScissor(cmd, 0, 1, &rbi.renderArea);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_gr_pipe);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_playout, 0, 1, &src_set, 0, NULL);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_playout, 1, 1, &s_clut_set, 0, NULL);
+    vkCmdPushConstants(cmd, s_playout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(*pc), pc);
+    vkCmdDraw(cmd, 3, 1, 0, 0);
+    vkCmdEndRenderPass(cmd);
+}
+
 /* Build pipeline key + push constants for the current GE state. Always succeeds. */
 static void build_state(int persp, int sprite, Batch *b) {
     GeState *g = s_ge;
@@ -1896,7 +2005,7 @@ static void build_state(int persp, int sprite, Batch *b) {
                   static int sharp = -1; if (sharp < 0) sharp = getenv("SR_GLOWSHARP") ? 1 : 0;   /* A/B tests */
                   if (s_sc > 1 && !sharp && !remap && linear && g_ge_glow_buf && src->fba == (g_ge_glow_buf & 0x001FFFFFu)) {
                       flags |= F_LOWRES;
-                      if (g_glow_taps == 1) flags |= F_LOWRES1;
+                      if (g_glow_taps != 4) flags |= F_LOWRES1;   /* also the fallback when the resolve cannot run */
                       static int n = 0;
                       if (n++ < 3) fprintf(stderr, "gegpu: glow buffer read softened (%ux%u, scale %d)\n", (unsigned)g->tex_w, (unsigned)g->tex_h, s_sc);
                   } }
@@ -1962,6 +2071,30 @@ static void build_state(int persp, int sprite, Batch *b) {
                 b->pc.texsize[1] = (float)FB_H;
                 b->pc.texsize[2] = (float)(pix % src->stride);
                 b->pc.texsize[3] = (float)(pix / src->stride);
+                /* the glow buffer read at low resolution: resolve it once (glow_resolve), then
+                 * sample the 1x result. Region: the texels the read reaches (+1 for bilinear). */
+                const uint32_t gw = pix % src->stride + g->tex_w + 1, gh = pix / src->stride + g->tex_h + 1;
+                if (g_glow_taps == 5 && s_gr_ok && (flags & F_LOWRES) && (flags & F_DEPAL) && !remap &&
+                    src != s_cur && gw <= GR_W && gh <= GR_H && g->tex_w && g->tex_h) {
+                    if (s_nbatch && s_gr_inuse) submit_pending();   /* they read the previous resolve */
+                    if (cmd_begin()) {
+                        glow_resolve_record(s_cmd, src->img, &src->layout, src->set_n, &b->pc, gw, gh);
+                        cmd_submit();
+                    }
+                    if (s_fi_on && s_fi_ok) {
+                        if (s_fi_nops < FI_MAX_OPS) {
+                            const int o = s_fi_nops++;
+                            FiOp *op = &s_fi_ops[o];
+                            op->type = FI_OP_GLOWRES; op->tgt = (int)(src - s_tgts); op->b0 = gw; op->nb = gh;
+                            s_fi_oppc[o] = b->pc;
+                        } else fi_invalidate();
+                    }
+                    flags &= ~(uint32_t)(F_DEPAL | F_LOWRES | F_LOWRES1);
+                    b->dset = s_gr_set;
+                    b->pc.texsize[0] = (float)GR_W;
+                    b->pc.texsize[1] = (float)GR_H;
+                    s_gr_inuse = 1;
+                }
             } else {
                 /* incompatible stride/format reinterpretation: VRAM + decoder (rare) */
                 static int nlog = 0;
@@ -2665,6 +2798,12 @@ static int fi_replay(Target *disp, float t) {
     for (int o = 0; o < s_fi_nops; o++) {
         const FiOp *op = &s_fi_ops[o];
         Shadow *sh = &s_shadow[op->tgt];
+        if (op->type == FI_OP_GLOWRES) {   /* glow resolve: from the shadow if drawn this frame */
+            Target *rt = &s_tgts[op->tgt];
+            if (s_fi_seeded[op->tgt]) glow_resolve_record(s_cmd, sh->img, &sh->layout, sh->set_n, &s_fi_oppc[o], op->b0, op->nb);
+            else                      glow_resolve_record(s_cmd, rt->img, &rt->layout, rt->set_n, &s_fi_oppc[o], op->b0, op->nb);
+            continue;
+        }
         if (op->type == FI_OP_SNAP) {      /* feedback source copy: the shadow if drawn this frame */
             const int sd = s_fi_seeded[op->tgt];
             Target *rt = &s_tgts[op->tgt];
@@ -3081,8 +3220,8 @@ int gegpu_init(void) {
     dpc.maxSets = MAX_TEX; dpc.poolSizeCount = 1; dpc.pPoolSizes = &dps;
     dpc.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;   /* LRU eviction */
     VKC(vkCreateDescriptorPool(s_dev, &dpc, NULL, &s_dpool_tex));
-    VkDescriptorPoolSize dpsf = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4 * MAX_TGT + 4 };   /* targets, their interpolation shadows, fixed sets */
-    dpc.maxSets = 4 * MAX_TGT + 4; dpc.pPoolSizes = &dpsf;
+    VkDescriptorPoolSize dpsf = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4 * MAX_TGT + 6 };   /* targets, their interpolation shadows, fixed sets */
+    dpc.maxSets = 4 * MAX_TGT + 6; dpc.pPoolSizes = &dpsf;
     dpc.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
     VKC(vkCreateDescriptorPool(s_dev, &dpc, NULL, &s_dpool_fix));
 
@@ -3131,6 +3270,8 @@ int gegpu_init(void) {
             return 0;
         s_white_set = make_descriptor(s_white_view, s_white_smp, s_dpool_fix);
         if (!s_white_set) return 0;
+        glow_resolve_init();
+        if (!s_gr_ok) fprintf(stderr, "gegpu: glow resolve unavailable (reads the buffer directly)\n");
     }
 
     s_sc = sdl3vk_render_scale();

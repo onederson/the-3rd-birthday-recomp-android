@@ -77,6 +77,10 @@ for st in vert frag; do
     if command -v glslc >/dev/null; then glslc -O -mfmt=c -o "$SH/psp_$st.inc" "$SH/shaders/psp.$st"
     else echo "warning: shaders/psp.$st changed but glslc is missing; using the old psp_$st.inc"; fi
   fi
+  if [ "$SH/shaders/glow_resolve.$st" -nt "$SH/glow_resolve_$st.inc" ]; then   # glow buffer resolve (ge_gpu.c)
+    if command -v glslc >/dev/null; then glslc -O -mfmt=c -o "$SH/glow_resolve_$st.inc" "$SH/shaders/glow_resolve.$st"
+    else echo "warning: shaders/glow_resolve.$st changed but glslc is missing; using the old .inc"; fi
+  fi
 done
 
 # Game addresses: versions/<game>.toml [addresses] -> ADDR_* defines (nothing hardcoded in C).
