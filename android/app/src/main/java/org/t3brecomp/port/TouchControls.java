@@ -12,8 +12,12 @@ import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
 import android.view.View;
 
+import org.json.JSONObject;
+
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Transparent, fullscreen touch overlay providing virtual PSP controls.
@@ -36,6 +40,38 @@ public class TouchControls extends View {
     public static final int BTN_CROSS    = 0x4000;
     public static final int BTN_SQUARE   = 0x8000;
     public static final int BTN_MENU     = 0x80000000;
+
+    // Editable layout item IDs
+    public static final String ITEM_DPAD   = "dpad";
+    public static final String ITEM_FACE   = "face";
+    public static final String ITEM_L      = "l";
+    public static final String ITEM_R      = "r";
+    public static final String ITEM_SELECT = "select";
+    public static final String ITEM_START  = "start";
+    public static final String ITEM_ANALOG = "analog";
+    public static final String ITEM_MENU   = "menu";
+    public static final String[] ITEM_IDS = {
+            ITEM_DPAD, ITEM_FACE, ITEM_L, ITEM_R, ITEM_SELECT, ITEM_START, ITEM_ANALOG, ITEM_MENU
+    };
+
+    private static final float MIN_ITEM_SCALE = 0.5f;
+    private static final float MAX_ITEM_SCALE = 2.0f;
+
+    private static final class ItemLayout {
+        boolean hasPos = false;
+        float cxFrac = 0f;
+        float cyFrac = 0f;
+        float scale = 1.0f;
+        // Computed pixel center and half-extents from last updateLayout()
+        float cx = 0f;
+        float cy = 0f;
+        float halfW = 0f;
+        float halfH = 0f;
+    }
+
+    private final Map<String, ItemLayout> mItemLayouts = new LinkedHashMap<>();
+    private boolean mEditMode = false;
+    private float mAnalogScale = 1.0f;
 
     // Paints
     private final Paint mNormalFillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -70,6 +106,7 @@ public class TouchControls extends View {
     private float mAnalogPinRadius = 0f;
 
     // Analog zone bounds
+    private float mAnalogZoneLeft = 0f;
     private float mAnalogZoneRight = 0f;
     private float mAnalogZoneTop = 0f;
     private float mAnalogZoneBottom = 0f;
@@ -179,6 +216,193 @@ public class TouchControls extends View {
         mButtons.add(mBtnR);
         mButtons.add(mBtnSelect);
         mButtons.add(mBtnStart);
+
+        for (String id : ITEM_IDS) {
+            mItemLayouts.put(id, new ItemLayout());
+        }
+    }
+
+    // ---------------------------------------------------------------- layout customization API
+
+    public void setEditMode(boolean editMode) {
+        if (mEditMode == editMode) return;
+        if (editMode) {
+            resetTouches();
+            mEditMode = true;
+        } else {
+            mEditMode = false;
+            resetTouches();
+        }
+        invalidate();
+    }
+
+    public boolean isEditMode() {
+        return mEditMode;
+    }
+
+    public void loadLayoutJson(String json) {
+        for (ItemLayout il : mItemLayouts.values()) {
+            il.hasPos = false;
+            il.cxFrac = 0f;
+            il.cyFrac = 0f;
+            il.scale = 1.0f;
+        }
+        if (json != null && !json.isEmpty()) {
+            try {
+                JSONObject root = new JSONObject(json);
+                for (String id : ITEM_IDS) {
+                    JSONObject obj = root.optJSONObject(id);
+                    if (obj == null) continue;
+                    ItemLayout il = mItemLayouts.get(id);
+                    if (obj.has("x") && obj.has("y")) {
+                        double x = obj.optDouble("x", Double.NaN);
+                        double y = obj.optDouble("y", Double.NaN);
+                        if (!Double.isNaN(x) && !Double.isInfinite(x) && !Double.isNaN(y) && !Double.isInfinite(y)) {
+                            il.hasPos = true;
+                            il.cxFrac = Math.max(0f, Math.min(1f, (float) x));
+                            il.cyFrac = Math.max(0f, Math.min(1f, (float) y));
+                        }
+                    }
+                    double s = obj.optDouble("s", 1.0);
+                    if (!Double.isNaN(s) && !Double.isInfinite(s)) {
+                        il.scale = clampItemScale((float) s);
+                    }
+                }
+            } catch (Exception ignored) { }
+        }
+        if (getWidth() > 0 && getHeight() > 0) updateLayout(getWidth(), getHeight());
+        invalidate();
+    }
+
+    public String saveLayoutJson() {
+        JSONObject root = new JSONObject();
+        try {
+            for (String id : ITEM_IDS) {
+                ItemLayout il = mItemLayouts.get(id);
+                if (!il.hasPos && Math.abs(il.scale - 1.0f) < 0.001f) continue;
+                JSONObject obj = new JSONObject();
+                if (il.hasPos) {
+                    obj.put("x", (double) il.cxFrac);
+                    obj.put("y", (double) il.cyFrac);
+                }
+                if (Math.abs(il.scale - 1.0f) >= 0.001f) {
+                    obj.put("s", (double) il.scale);
+                }
+                root.put(id, obj);
+            }
+        } catch (Exception ignored) { }
+        return root.length() == 0 ? "" : root.toString();
+    }
+
+    public void resetLayout() {
+        for (ItemLayout il : mItemLayouts.values()) {
+            il.hasPos = false;
+            il.cxFrac = 0f;
+            il.cyFrac = 0f;
+            il.scale = 1.0f;
+        }
+        if (getWidth() > 0 && getHeight() > 0) updateLayout(getWidth(), getHeight());
+        invalidate();
+    }
+
+    public float getItemCenterX(String id) {
+        ItemLayout il = mItemLayouts.get(id);
+        return il != null ? il.cx : 0f;
+    }
+
+    public float getItemCenterY(String id) {
+        ItemLayout il = mItemLayouts.get(id);
+        return il != null ? il.cy : 0f;
+    }
+
+    public float getItemScale(String id) {
+        ItemLayout il = mItemLayouts.get(id);
+        return il != null ? il.scale : 1.0f;
+    }
+
+    public void setItemPosition(String id, float cxPx, float cyPx) {
+        ItemLayout il = mItemLayouts.get(id);
+        int w = getWidth(), h = getHeight();
+        if (il == null || w <= 0 || h <= 0) return;
+        float cx = clampCenter(cxPx, il.halfW, w);
+        float cy = clampCenter(cyPx, il.halfH, h);
+        il.hasPos = true;
+        il.cxFrac = cx / (float) w;
+        il.cyFrac = cy / (float) h;
+        updateLayout(w, h);
+        invalidate();
+    }
+
+    public void setItemScale(String id, float scale) {
+        ItemLayout il = mItemLayouts.get(id);
+        if (il == null) return;
+        il.scale = clampItemScale(scale);
+        if (getWidth() > 0 && getHeight() > 0) updateLayout(getWidth(), getHeight());
+        invalidate();
+    }
+
+    public RectF getItemBounds(String id) {
+        ItemLayout il = mItemLayouts.get(id);
+        if (il == null) return new RectF();
+        return new RectF(il.cx - il.halfW, il.cy - il.halfH, il.cx + il.halfW, il.cy + il.halfH);
+    }
+
+    public String hitTestItem(float x, float y) {
+        String bestId = null;
+        float bestDistSq = Float.MAX_VALUE;
+        for (String id : ITEM_IDS) {
+            ItemLayout il = mItemLayouts.get(id);
+            if (il == null) continue;
+            if (itemContains(id, il, x, y)) {
+                float dx = x - il.cx;
+                float dy = y - il.cy;
+                float distSq = dx * dx + dy * dy;
+                if (distSq < bestDistSq) {
+                    bestDistSq = distSq;
+                    bestId = id;
+                }
+            }
+        }
+        return bestId;
+    }
+
+    private boolean itemContains(String id, ItemLayout il, float x, float y) {
+        switch (id) {
+            case ITEM_DPAD:
+                if (mBtnUp.contains(x, y) || mBtnDown.contains(x, y)
+                        || mBtnLeft.contains(x, y) || mBtnRight.contains(x, y)) return true;
+                break;
+            case ITEM_FACE:
+                if (mBtnTriangle.contains(x, y) || mBtnCross.contains(x, y)
+                        || mBtnSquare.contains(x, y) || mBtnCircle.contains(x, y)) return true;
+                break;
+            case ITEM_MENU: {
+                float hitR = Math.max(mBtnMenu.radius * 1.25f, 20.0f * mDp);
+                float dx = x - il.cx, dy = y - il.cy;
+                return dx * dx + dy * dy <= hitR * hitR;
+            }
+            case ITEM_ANALOG: {
+                float hitR = Math.max(mAnalogRadius * 1.15f, 24.0f * mDp);
+                float dx = x - il.cx, dy = y - il.cy;
+                return dx * dx + dy * dy <= hitR * hitR;
+            }
+            default:
+                break;
+        }
+        float padX = Math.max(il.halfW * 0.15f, 8.0f * mDp);
+        float padY = Math.max(il.halfH * 0.15f, 8.0f * mDp);
+        return x >= (il.cx - il.halfW - padX) && x <= (il.cx + il.halfW + padX)
+                && y >= (il.cy - il.halfH - padY) && y <= (il.cy + il.halfH + padY);
+    }
+
+    private static float clampItemScale(float s) {
+        return Math.max(MIN_ITEM_SCALE, Math.min(MAX_ITEM_SCALE, s));
+    }
+
+    private static float clampCenter(float c, float halfExtent, float dim) {
+        float min = Math.min(halfExtent, dim * 0.5f);
+        float max = Math.max(dim - halfExtent, dim * 0.5f);
+        return Math.max(min, Math.min(max, c));
     }
 
     @Override
@@ -208,63 +432,193 @@ public class TouchControls extends View {
         float marginBottom = Math.max(12.0f * dp, h * 0.025f);
 
         // L and R buttons (~90x44dp)
-        float lrWidth = 90.0f * dp;
-        float lrHeight = 44.0f * dp;
-        float lrCorner = 8.0f * dp;
-        mBtnL.update(marginX, marginTop, marginX + lrWidth, marginTop + lrHeight, lrCorner);
-        mBtnR.update(w - marginXRight - lrWidth, marginTop, w - marginXRight, marginTop + lrHeight, lrCorner);
+        float defLrW = 90.0f * dp;
+        float defLrH = 44.0f * dp;
+
+        ItemLayout ilL = mItemLayouts.get(ITEM_L);
+        float sL = ilL.scale;
+        float lW = defLrW * sL;
+        float lH = defLrH * sL;
+        float lCorner = 8.0f * dp * sL;
+        float lCx = ilL.hasPos ? clampCenter(ilL.cxFrac * w, lW * 0.5f, w) : (marginX + defLrW * 0.5f);
+        float lCy = ilL.hasPos ? clampCenter(ilL.cyFrac * h, lH * 0.5f, h) : (marginTop + defLrH * 0.5f);
+        if (!ilL.hasPos && sL != 1.0f) {
+            lCx = clampCenter(lCx, lW * 0.5f, w);
+            lCy = clampCenter(lCy, lH * 0.5f, h);
+        }
+        ilL.cx = lCx; ilL.cy = lCy; ilL.halfW = lW * 0.5f; ilL.halfH = lH * 0.5f;
+        mBtnL.itemScale = sL;
+        mBtnL.update(lCx - lW * 0.5f, lCy - lH * 0.5f, lCx + lW * 0.5f, lCy + lH * 0.5f, lCorner);
+
+        ItemLayout ilR = mItemLayouts.get(ITEM_R);
+        float sR = ilR.scale;
+        float rW = defLrW * sR;
+        float rH = defLrH * sR;
+        float rCorner = 8.0f * dp * sR;
+        float rCx = ilR.hasPos ? clampCenter(ilR.cxFrac * w, rW * 0.5f, w) : (w - marginXRight - defLrW * 0.5f);
+        float rCy = ilR.hasPos ? clampCenter(ilR.cyFrac * h, rH * 0.5f, h) : (marginTop + defLrH * 0.5f);
+        if (!ilR.hasPos && sR != 1.0f) {
+            rCx = clampCenter(rCx, rW * 0.5f, w);
+            rCy = clampCenter(rCy, rH * 0.5f, h);
+        }
+        ilR.cx = rCx; ilR.cy = rCy; ilR.halfW = rW * 0.5f; ilR.halfH = rH * 0.5f;
+        mBtnR.itemScale = sR;
+        mBtnR.update(rCx - rW * 0.5f, rCy - rH * 0.5f, rCx + rW * 0.5f, rCy + rH * 0.5f, rCorner);
 
         // Menu button (~40dp, top center)
-        float menuRadius = 20.0f * dp;
-        mBtnMenu.update(w / 2.0f, marginTop + menuRadius, menuRadius);
+        ItemLayout ilMenu = mItemLayouts.get(ITEM_MENU);
+        float sMenu = ilMenu.scale;
+        float defMenuRadius = 20.0f * dp;
+        float menuRadius = defMenuRadius * sMenu;
+        float menuCx = ilMenu.hasPos ? clampCenter(ilMenu.cxFrac * w, menuRadius, w) : (w / 2.0f);
+        float menuCy = ilMenu.hasPos ? clampCenter(ilMenu.cyFrac * h, menuRadius, h) : (marginTop + defMenuRadius);
+        if (!ilMenu.hasPos && sMenu != 1.0f) {
+            menuCx = clampCenter(menuCx, menuRadius, w);
+            menuCy = clampCenter(menuCy, menuRadius, h);
+        }
+        ilMenu.cx = menuCx; ilMenu.cy = menuCy; ilMenu.halfW = menuRadius; ilMenu.halfH = menuRadius;
+        mBtnMenu.itemScale = sMenu;
+        mBtnMenu.update(menuCx, menuCy, menuRadius);
 
         // Select and Start (~64x30dp, bottom center, side by side)
-        float ssWidth = 64.0f * dp;
-        float ssHeight = 30.0f * dp;
-        float ssCorner = 6.0f * dp;
-        float ssBottom = h - marginBottom;
-        float ssTop = ssBottom - ssHeight;
-        mBtnSelect.update(w / 2.0f - 8.0f * dp - ssWidth, ssTop, w / 2.0f - 8.0f * dp, ssBottom, ssCorner);
-        mBtnStart.update(w / 2.0f + 8.0f * dp, ssTop, w / 2.0f + 8.0f * dp + ssWidth, ssBottom, ssCorner);
+        float defSsW = 64.0f * dp;
+        float defSsH = 30.0f * dp;
+        float defSsBottom = h - marginBottom;
+        float defSsTop = defSsBottom - defSsH;
+
+        ItemLayout ilSel = mItemLayouts.get(ITEM_SELECT);
+        float sSel = ilSel.scale;
+        float selW = defSsW * sSel;
+        float selH = defSsH * sSel;
+        float selCorner = 6.0f * dp * sSel;
+        float selCx = ilSel.hasPos ? clampCenter(ilSel.cxFrac * w, selW * 0.5f, w)
+                : (w / 2.0f - 8.0f * dp - defSsW * 0.5f);
+        float selCy = ilSel.hasPos ? clampCenter(ilSel.cyFrac * h, selH * 0.5f, h)
+                : ((defSsTop + defSsBottom) * 0.5f);
+        if (!ilSel.hasPos && sSel != 1.0f) {
+            selCx = clampCenter(selCx, selW * 0.5f, w);
+            selCy = clampCenter(selCy, selH * 0.5f, h);
+        }
+        ilSel.cx = selCx; ilSel.cy = selCy; ilSel.halfW = selW * 0.5f; ilSel.halfH = selH * 0.5f;
+        mBtnSelect.itemScale = sSel;
+        mBtnSelect.update(selCx - selW * 0.5f, selCy - selH * 0.5f, selCx + selW * 0.5f, selCy + selH * 0.5f, selCorner);
+
+        ItemLayout ilStart = mItemLayouts.get(ITEM_START);
+        float sStart = ilStart.scale;
+        float startW = defSsW * sStart;
+        float startH = defSsH * sStart;
+        float startCorner = 6.0f * dp * sStart;
+        float startCx = ilStart.hasPos ? clampCenter(ilStart.cxFrac * w, startW * 0.5f, w)
+                : (w / 2.0f + 8.0f * dp + defSsW * 0.5f);
+        float startCy = ilStart.hasPos ? clampCenter(ilStart.cyFrac * h, startH * 0.5f, h)
+                : ((defSsTop + defSsBottom) * 0.5f);
+        if (!ilStart.hasPos && sStart != 1.0f) {
+            startCx = clampCenter(startCx, startW * 0.5f, w);
+            startCy = clampCenter(startCy, startH * 0.5f, h);
+        }
+        ilStart.cx = startCx; ilStart.cy = startCy; ilStart.halfW = startW * 0.5f; ilStart.halfH = startH * 0.5f;
+        mBtnStart.itemScale = sStart;
+        mBtnStart.update(startCx - startW * 0.5f, startCy - startH * 0.5f, startCx + startW * 0.5f, startCy + startH * 0.5f, startCorner);
 
         // D-Pad (~44dp buttons, cross, above analog on left)
-        float dpadBtnRadius = 22.0f * dp;
-        float dpadOffset = 38.0f * dp;
-        float dpadCenterX = marginX + 60.0f * dp;
-        float dpadCenterY = marginTop + lrHeight + 65.0f * dp;
+        float defDpadBtnRadius = 22.0f * dp;
+        float defDpadOffset = 38.0f * dp;
+        float defDpadCenterX = marginX + 60.0f * dp;
+        float defDpadCenterY = marginTop + defLrH + 65.0f * dp;
 
+        ItemLayout ilDpad = mItemLayouts.get(ITEM_DPAD);
+        float sDpad = ilDpad.scale;
+        float dpadBtnRadius = defDpadBtnRadius * sDpad;
+        float dpadOffset = defDpadOffset * sDpad;
+        float dpadHalf = dpadOffset + dpadBtnRadius;
+        float dpadCenterX = ilDpad.hasPos ? clampCenter(ilDpad.cxFrac * w, dpadHalf, w) : defDpadCenterX;
+        float dpadCenterY = ilDpad.hasPos ? clampCenter(ilDpad.cyFrac * h, dpadHalf, h) : defDpadCenterY;
+        if (!ilDpad.hasPos && sDpad != 1.0f) {
+            dpadCenterX = clampCenter(dpadCenterX, dpadHalf, w);
+            dpadCenterY = clampCenter(dpadCenterY, dpadHalf, h);
+        }
+        ilDpad.cx = dpadCenterX; ilDpad.cy = dpadCenterY; ilDpad.halfW = dpadHalf; ilDpad.halfH = dpadHalf;
+
+        mBtnUp.itemScale = sDpad;
+        mBtnDown.itemScale = sDpad;
+        mBtnLeft.itemScale = sDpad;
+        mBtnRight.itemScale = sDpad;
         mBtnUp.update(dpadCenterX, dpadCenterY - dpadOffset, dpadBtnRadius);
         mBtnDown.update(dpadCenterX, dpadCenterY + dpadOffset, dpadBtnRadius);
         mBtnLeft.update(dpadCenterX - dpadOffset, dpadCenterY, dpadBtnRadius);
         mBtnRight.update(dpadCenterX + dpadOffset, dpadCenterY, dpadBtnRadius);
 
         // Face buttons (~56dp each, diamond on bottom right)
-        float faceRadius = 27.0f * dp;
-        float faceOffset = 46.0f * dp;
-        float faceCenterX = w - marginXRight - 75.0f * dp;
-        float faceCenterY = h - marginBottom - 75.0f * dp;
+        float defFaceRadius = 27.0f * dp;
+        float defFaceOffset = 46.0f * dp;
+        float defFaceCenterX = w - marginXRight - 75.0f * dp;
+        float defFaceCenterY = h - marginBottom - 75.0f * dp;
 
+        ItemLayout ilFace = mItemLayouts.get(ITEM_FACE);
+        float sFace = ilFace.scale;
+        float faceRadius = defFaceRadius * sFace;
+        float faceOffset = defFaceOffset * sFace;
+        float faceHalf = faceOffset + faceRadius;
+        float faceCenterX = ilFace.hasPos ? clampCenter(ilFace.cxFrac * w, faceHalf, w) : defFaceCenterX;
+        float faceCenterY = ilFace.hasPos ? clampCenter(ilFace.cyFrac * h, faceHalf, h) : defFaceCenterY;
+        if (!ilFace.hasPos && sFace != 1.0f) {
+            faceCenterX = clampCenter(faceCenterX, faceHalf, w);
+            faceCenterY = clampCenter(faceCenterY, faceHalf, h);
+        }
+        ilFace.cx = faceCenterX; ilFace.cy = faceCenterY; ilFace.halfW = faceHalf; ilFace.halfH = faceHalf;
+
+        mBtnTriangle.itemScale = sFace;
+        mBtnCross.itemScale = sFace;
+        mBtnSquare.itemScale = sFace;
+        mBtnCircle.itemScale = sFace;
         mBtnTriangle.update(faceCenterX, faceCenterY - faceOffset, faceRadius);
         mBtnCross.update(faceCenterX, faceCenterY + faceOffset, faceRadius);
         mBtnSquare.update(faceCenterX - faceOffset, faceCenterY, faceRadius);
         mBtnCircle.update(faceCenterX + faceOffset, faceCenterY, faceRadius);
 
         // Analog stick (~60dp radius)
-        mAnalogRadius = 60.0f * dp;
-        mAnalogPinRadius = 26.0f * dp;
-        mDefaultAnalogX = dpadCenterX;
-        mDefaultAnalogY = Math.max(dpadCenterY + dpadOffset + dpadBtnRadius + mAnalogRadius + 15.0f * dp,
-                h - marginBottom - mAnalogRadius - 10.0f * dp);
+        float defAnalogRadius = 60.0f * dp;
+        float defDpadBottom = defDpadCenterY + defDpadOffset + defDpadBtnRadius;
+        float defAnalogX = defDpadCenterX;
+        float defAnalogY = Math.max(defDpadBottom + defAnalogRadius + 15.0f * dp,
+                h - marginBottom - defAnalogRadius - 10.0f * dp);
 
-        // Analog zone: bottom-left area (~45% width, ~60% height, below D-pad)
-        mAnalogZoneRight = w * 0.45f;
-        float dpadBottom = dpadCenterY + dpadOffset + dpadBtnRadius;
-        mAnalogZoneTop = Math.max(h * 0.40f, dpadBottom + 5.0f * dp);
-        mAnalogZoneBottom = h;
+        ItemLayout ilAnalog = mItemLayouts.get(ITEM_ANALOG);
+        float sAnalog = ilAnalog.scale;
+        mAnalogScale = sAnalog;
+        mAnalogRadius = defAnalogRadius * sAnalog;
+        mAnalogPinRadius = 26.0f * dp * sAnalog;
+        mDefaultAnalogX = ilAnalog.hasPos ? clampCenter(ilAnalog.cxFrac * w, mAnalogRadius, w) : defAnalogX;
+        mDefaultAnalogY = ilAnalog.hasPos ? clampCenter(ilAnalog.cyFrac * h, mAnalogRadius, h) : defAnalogY;
+        if (!ilAnalog.hasPos && sAnalog != 1.0f) {
+            mDefaultAnalogX = clampCenter(mDefaultAnalogX, mAnalogRadius, w);
+            mDefaultAnalogY = clampCenter(mDefaultAnalogY, mAnalogRadius, h);
+        }
+        ilAnalog.cx = mDefaultAnalogX;
+        ilAnalog.cy = mDefaultAnalogY;
+        ilAnalog.halfW = mAnalogRadius;
+        ilAnalog.halfH = mAnalogRadius;
+
+        // Analog zone: default bottom-left area when analog is unmodified; follows center & scale when customized
+        if (!ilAnalog.hasPos && Math.abs(sAnalog - 1.0f) < 0.001f) {
+            mAnalogZoneLeft = 0f;
+            mAnalogZoneRight = w * 0.45f;
+            float dpadBottomRef = (!ilDpad.hasPos && Math.abs(sDpad - 1.0f) < 0.001f)
+                    ? (dpadCenterY + dpadOffset + dpadBtnRadius)
+                    : defDpadBottom;
+            mAnalogZoneTop = Math.max(h * 0.40f, dpadBottomRef + 5.0f * dp);
+            mAnalogZoneBottom = h;
+        } else {
+            float zoneR = mAnalogRadius * 1.85f;
+            mAnalogZoneLeft = mDefaultAnalogX - zoneR;
+            mAnalogZoneRight = mDefaultAnalogX + zoneR;
+            mAnalogZoneTop = mDefaultAnalogY - zoneR;
+            mAnalogZoneBottom = mDefaultAnalogY + zoneR;
+        }
     }
 
     private boolean isInAnalogZone(float x, float y) {
-        return x >= 0 && x <= mAnalogZoneRight && y >= mAnalogZoneTop && y <= mAnalogZoneBottom;
+        return x >= mAnalogZoneLeft && x <= mAnalogZoneRight && y >= mAnalogZoneTop && y <= mAnalogZoneBottom;
     }
 
     private int getPointerButton(int pointerId) {
@@ -298,6 +652,7 @@ public class TouchControls extends View {
 
     @Override
     public boolean onTouchEvent(MotionEvent event) {
+        if (mEditMode) return false;
         int action = event.getActionMasked();
         int actionIndex = event.getActionIndex();
         int pointerId = event.getPointerId(actionIndex);
@@ -393,7 +748,7 @@ public class TouchControls extends View {
             mLastButtons = buttons;
             mLastLx = lx;
             mLastLy = ly;
-            nativeTouch(buttons, lx, ly);
+            if (!mEditMode) nativeTouch(buttons, lx, ly);
             invalidate();
         } else if (mAnalogActive) {
             invalidate();
@@ -410,7 +765,7 @@ public class TouchControls extends View {
             mLastButtons = 0;
             mLastLx = -1;
             mLastLy = -1;
-            nativeTouch(0, -1, -1);
+            if (!mEditMode) nativeTouch(0, -1, -1);
             invalidate();
         }
     }
@@ -456,7 +811,7 @@ public class TouchControls extends View {
 
             canvas.drawCircle(mDefaultAnalogX, mDefaultAnalogY, mAnalogPinRadius, mRestPinFillPaint);
             canvas.drawCircle(mDefaultAnalogX, mDefaultAnalogY, mAnalogPinRadius, mRestPinStrokePaint);
-            canvas.drawCircle(mDefaultAnalogX, mDefaultAnalogY, 2.5f * mDp, mRestPinStrokePaint);
+            canvas.drawCircle(mDefaultAnalogX, mDefaultAnalogY, 2.5f * mDp * mAnalogScale, mRestPinStrokePaint);
         } else {
             // Floating active position
             canvas.drawCircle(mAnalogCenterX, mAnalogCenterY, mAnalogRadius, mNormalFillPaint);
@@ -474,13 +829,14 @@ public class TouchControls extends View {
 
             canvas.drawCircle(pinX, pinY, mAnalogPinRadius, mPressedFillPaint);
             canvas.drawCircle(pinX, pinY, mAnalogPinRadius, mPressedStrokePaint);
-            canvas.drawCircle(pinX, pinY, 3.0f * mDp, mPressedStrokePaint);
+            canvas.drawCircle(pinX, pinY, 3.0f * mDp * mAnalogScale, mPressedStrokePaint);
         }
     }
 
     // Button hierarchy
     private abstract static class Button {
         final int mask;
+        float itemScale = 1.0f;
         Button(int mask) { this.mask = mask; }
         abstract boolean contains(float x, float y);
         abstract float distSqToCenter(float x, float y);
@@ -553,7 +909,7 @@ public class TouchControls extends View {
             canvas.drawCircle(cx, cy, radius, fill);
             canvas.drawCircle(cx, cy, radius, stroke);
 
-            float dp = tc.mDp;
+            float dp = tc.mDp * itemScale;
             if (symbolType >= 1 && symbolType <= 4) {
                 tc.mArrowPaint.setColor(pressed ? Color.argb(230, 255, 255, 255) : Color.argb(140, 255, 255, 255));
                 canvas.drawPath(path, tc.mArrowPaint);
@@ -633,7 +989,7 @@ public class TouchControls extends View {
             canvas.drawRoundRect(rect, cornerRadius, cornerRadius, fill);
             canvas.drawRoundRect(rect, cornerRadius, cornerRadius, stroke);
 
-            float dp = tc.mDp;
+            float dp = tc.mDp * itemScale;
             tc.mTextPaint.setTextSize(textSizeDp * dp);
             tc.mTextPaint.setColor(pressed ? Color.argb(240, 255, 255, 255) : Color.argb(160, 255, 255, 255));
 

@@ -53,6 +53,7 @@ public class SettingsPanel extends FrameLayout {
         void setTouchOpacity(float a);
         void setTouchSize(float s);
         void setTextScale(float s);
+        void editTouchLayout();
         int[] refreshRates();             // the display's rates (Hz, rounded, ascending)
     }
 
@@ -325,6 +326,7 @@ public class SettingsPanel extends FrameLayout {
                 v -> Math.round(v * 100) + "%", mHost::setTouchOpacity);
         localSlider(L("Tamanho", "Size"), 0.7f, 1.5f, 0.05f, mHost.touchSize(),
                 v -> Math.round(v * 100) + "%", mHost::setTouchSize);
+        action(L("Editar layout", "Edit layout"), false, mHost::editTouchLayout);
 
         section(L("Controle físico", "Controller"));
         if (!controllerConnected())

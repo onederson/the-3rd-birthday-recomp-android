@@ -20,6 +20,7 @@ import org.libsdl.app.SDLActivity;
  *  libgame.so, the game code recompiled from the player's disc. */
 public class GameActivity extends SDLActivity implements SettingsPanel.Host {
     private TouchControls mTouchControls;
+    private TouchLayoutEditor mTouchEditor;
     private SettingsPanel mSettings;
     private SharedPreferences mPrefs;
     private boolean mControllerSeen = false;   // auto mode: a controller hid the touch controls
@@ -40,6 +41,7 @@ public class GameActivity extends SDLActivity implements SettingsPanel.Host {
             mLayout.addView(mTouchControls, new RelativeLayout.LayoutParams(
                     RelativeLayout.LayoutParams.MATCH_PARENT,
                     RelativeLayout.LayoutParams.MATCH_PARENT));
+            mTouchControls.loadLayoutJson(mPrefs.getString("touch_layout", null));
             applyTouchPrefs();
             // no system focus outline around the game (it appeared after using the settings
             // panel with a controller: Android draws it on the focused surface in key mode)
@@ -53,7 +55,8 @@ public class GameActivity extends SDLActivity implements SettingsPanel.Host {
         // panel open, Back closes it.
         if (Build.VERSION.SDK_INT >= 33) {
             OnBackInvokedCallback consume = () -> {
-                if (mSettings != null && mSettings.isOpen()) mSettings.close();
+                if (isEditingLayout()) mTouchEditor.cancel();
+                else if (mSettings != null && mSettings.isOpen()) mSettings.close();
             };
             getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
                     OnBackInvokedDispatcher.PRIORITY_DEFAULT, consume);
@@ -200,6 +203,41 @@ public class GameActivity extends SDLActivity implements SettingsPanel.Host {
     @Override public void setTouchSize(float s) { mPrefs.edit().putFloat("touch_size", s).apply(); applyTouchPrefs(); }
     @Override public void setTextScale(float s) { mPrefs.edit().putFloat("text_scale", s).apply(); }
 
+    private boolean isEditingLayout() {
+        return mTouchEditor != null && mTouchEditor.getVisibility() == View.VISIBLE;
+    }
+
+    @Override
+    public void editTouchLayout() {
+        if (mLayout == null || mTouchControls == null) return;
+        if (mSettings != null) mSettings.setVisibility(View.GONE);
+        mTouchControls.setEditMode(true);
+        mTouchControls.setVisibility(View.VISIBLE);
+        if (mTouchEditor == null) {
+            mTouchEditor = new TouchLayoutEditor(this, mTouchControls, (saved, json) -> {
+                if (saved) {
+                    SharedPreferences.Editor ed = mPrefs.edit();
+                    if (json == null || json.isEmpty()) ed.remove("touch_layout");
+                    else ed.putString("touch_layout", json);
+                    ed.apply();
+                }
+                mTouchEditor.setVisibility(View.GONE);
+                applyTouchPrefs();
+                mTouchControls.setEditMode(false);
+                if (mSettings != null) {
+                    mSettings.setVisibility(View.VISIBLE);
+                    mSettings.bringToFront();
+                    mSettings.requestFocus();
+                }
+            });
+            mLayout.addView(mTouchEditor, new RelativeLayout.LayoutParams(
+                    RelativeLayout.LayoutParams.MATCH_PARENT,
+                    RelativeLayout.LayoutParams.MATCH_PARENT));
+        }
+        mTouchEditor.bringToFront();
+        mTouchEditor.open(mTouchControls.saveLayoutJson());
+    }
+
     private void applyTouchPrefs() {
         if (mTouchControls == null) return;
         mTouchControls.setAlpha(touchOpacity());
@@ -228,7 +266,7 @@ public class GameActivity extends SDLActivity implements SettingsPanel.Host {
     private void hideTouchControls() {
         if (mTouchControls != null && mTouchControls.getVisibility() != View.GONE) {
             mTouchControls.setVisibility(View.GONE);
-            TouchControls.nativeTouch(0, -1, -1);
+            if (!mTouchControls.isEditMode()) TouchControls.nativeTouch(0, -1, -1);
         }
     }
 
@@ -247,6 +285,18 @@ public class GameActivity extends SDLActivity implements SettingsPanel.Host {
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
         final int id = (event.getDeviceId() << 16) | (event.getKeyCode() & 0xFFFF);
+        if (isEditingLayout()) {
+            if (event.getAction() == KeyEvent.ACTION_UP && mGameDown.remove(id))
+                return super.dispatchKeyEvent(event);
+            if (event.getAction() == KeyEvent.ACTION_DOWN && mGameDown.contains(id)) return true;
+            if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0
+                    && (event.getKeyCode() == KeyEvent.KEYCODE_BACK
+                        || event.getKeyCode() == KeyEvent.KEYCODE_ESCAPE
+                        || event.getKeyCode() == KeyEvent.KEYCODE_BUTTON_B)) {
+                mTouchEditor.cancel();
+            }
+            return true;
+        }
         if (mSettings != null && mSettings.isOpen()) {
             if (event.getAction() == KeyEvent.ACTION_UP && mGameDown.remove(id))
                 return super.dispatchKeyEvent(event);
@@ -261,6 +311,9 @@ public class GameActivity extends SDLActivity implements SettingsPanel.Host {
 
     @Override
     public boolean dispatchGenericMotionEvent(MotionEvent event) {
+        if (isEditingLayout()) {
+            return super.dispatchGenericMotionEvent(event);
+        }
         if (mSettings != null && mSettings.isOpen()) {
             // the game (paused) still follows the sticks, triggers and hat: a stick held when the
             // panel opened must be seen returning to the centre, or Aya keeps running / the
@@ -274,7 +327,7 @@ public class GameActivity extends SDLActivity implements SettingsPanel.Host {
 
     @Override
     public boolean dispatchTouchEvent(MotionEvent event) {
-        if (touchMode() == 0 && mControllerSeen) {
+        if (!isEditingLayout() && touchMode() == 0 && mControllerSeen) {
             mControllerSeen = false;
             if (mTouchControls != null) mTouchControls.setVisibility(View.VISIBLE);
         }
