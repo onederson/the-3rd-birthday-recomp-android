@@ -30,6 +30,10 @@ typedef struct {
     /* Demuxed H.264 ES byte fifo; esCur = first byte not yet handed to the decoder */
     uint8_t *es; uint32_t esLen, esCap, esCur;
     int64_t nextTimeUs;            /* Synthetic input timestamp in microseconds */
+    int behind;                    /* frames the game asked for but got none (once frames flow) */
+    int started;                   /* first frame delivered */
+    int inFlight;                  /* pictures queued into the codec and not yet out */
+    int eosOut;                    /* the codec returned its end-of-stream buffer */
 } Dec;
 
 #define MAX_DEC 4
@@ -348,6 +352,7 @@ static int dec_open(Dec *d) {
     AMediaFormat_setString(fmt, AMEDIAFORMAT_KEY_MIME, "video/avc");
     AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_WIDTH, 480);
     AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_HEIGHT, 272);
+    AMediaFormat_setInt32(fmt, "low-latency", 1);   /* Android 11+: emit each picture as soon as decoded */
 
     media_status_t st = AMediaCodec_configure(d->codec, fmt, NULL, NULL, 0);
     AMediaFormat_delete(fmt);
@@ -420,18 +425,19 @@ static int feed_one(Dec *d, int eos) {
     }
 
     d->esCur = end;
+    d->inFlight++;
     d->nextTimeUs += 33367; /* ~29.97 fps (33.367 ms) */
     es_compact(d);
     return 1;
 }
 
 /* Pull one decoded frame. 1 = frame written, 0 = need more input/no frame, -1 = failure */
-static int pump_out(Dec *d, uint8_t *dst, int frameWidth, int pixelMode) {
+static int pump_out(Dec *d, uint8_t *dst, int frameWidth, int pixelMode, int64_t timeoutUs) {
     for (;;) {
         AMediaCodecBufferInfo info;
         memset(&info, 0, sizeof(info));
         /* Failure path / timeout bound: non-blocking dequeue output buffer (0 us) */
-        ssize_t outIdx = AMediaCodec_dequeueOutputBuffer(d->codec, &info, 0);
+        ssize_t outIdx = AMediaCodec_dequeueOutputBuffer(d->codec, &info, timeoutUs);
 
         if (outIdx == AMEDIACODEC_INFO_TRY_AGAIN_LATER) {
             return 0; /* No output frame ready yet */
@@ -453,12 +459,15 @@ static int pump_out(Dec *d, uint8_t *dst, int frameWidth, int pixelMode) {
         /* Failure path / EOS tracking: stream completed */
         if (info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) {
             d->drained = 1;
+            d->eosOut = 1;
+            d->inFlight = 0;
         }
 
         /* Failure path / empty buffer: release output buffer immediately */
         if (info.size <= 0) {
             AMediaCodec_releaseOutputBuffer(d->codec, (size_t)outIdx, false);
-            return 0;
+            if (d->drained) return 0;
+            continue;
         }
 
         size_t outBufSize = 0;
@@ -485,6 +494,7 @@ static int pump_out(Dec *d, uint8_t *dst, int frameWidth, int pixelMode) {
             return 0;
         }
 
+        if (d->inFlight > 0) d->inFlight--;
         /* Valid frame conversion */
         if (dst && frameWidth > 0 && pixelMode >= 0 && pixelMode <= 3) {
             if ((size_t)info.offset < outBufSize && (size_t)info.size <= outBufSize - (size_t)info.offset) {
@@ -560,58 +570,69 @@ uint32_t sr_h264_pending_bytes(int id) {
     Dec *d = &s_dec[id];
     uint32_t es = d->esLen - d->esCur;
     uint32_t ps = d->psLen - d->psPos;
-    return (ps >= 2048 ? ps : 0) + es;
+    /* Pictures still inside the codec count too (one packet each): otherwise the movie was declared
+     * over as soon as the compressed data was handed over, cutting the last ~1 s of video and audio. */
+    uint32_t inside = (!d->failed && !d->eosOut && d->inFlight > 0) ? (uint32_t)d->inFlight * 2048u : 0;
+    return (ps >= 2048 ? ps : 0) + es + inside;
 }
 
-int sr_h264_frame(int id, int eos, uint8_t *dst, int frameWidth, int pixelMode) {
-    /* Failure path: invalid id returns -1 */
-    if (id < 0 || id >= MAX_DEC || !s_dec[id].used) return -1;
-    Dec *d = &s_dec[id];
-    /* Failure path: broken decoder returns no frame without crashing */
-    if (d->failed || !d->codec) return 0;
-
+/* Hand every complete access unit we have to the decoder (until its input queue is full).
+ * Returns -1 on failure, else 0. */
+static int feed_all(Dec *d, int eos) {
     for (int guard = 0; guard < 4096; guard++) {
-        int r = pump_out(d, dst, frameWidth, pixelMode);
-        if (r > 0) return 1;
-        if (r < 0) {
-            d->failed = 1;
-            return 0; /* Failure path: output error, marked broken and return no frame */
-        }
-        if (d->failed) return 0;
-
         if (d->esCur < d->esLen) {
             int f = feed_one(d, eos);
-            if (f < 0) {
-                d->failed = 1;
-                return 0; /* Failure path: feed error, marked broken and return no frame */
-            }
-            if (f == 0) return 0;           /* Decoder input full: pump output next */
-            if (f == 2) {                   /* Next frame not complete yet */
-                if (!eos) return 0;
-            }
+            if (f < 0) return -1;
+            if (f == 0 || f == 2) return 0;      /* input full / next picture incomplete */
         } else if (eos && !d->drained) {
-            /* Failure path / EOS: send BUFFER_FLAG_END_OF_STREAM once and drain */
             ssize_t inIdx = AMediaCodec_dequeueInputBuffer(d->codec, 2000);
-            if (inIdx >= 0) {
-                media_status_t st = AMediaCodec_queueInputBuffer(d->codec, (size_t)inIdx, 0, 0,
-                                                                 (uint64_t)d->nextTimeUs,
-                                                                 AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM);
-                if (st != AMEDIA_OK) {
-                    log_error_once("queueInputBuffer EOS", (int)st);
-                    d->failed = 1;
-                    return 0;
-                }
-                d->drained = 1;
-            } else if (inIdx == AMEDIACODEC_INFO_TRY_AGAIN_LATER) {
-                return 0; /* Input queue busy, try again */
-            } else {
-                log_error_once("dequeueInputBuffer EOS", (int)inIdx);
-                d->failed = 1;
-                return 0;
-            }
+            if (inIdx == AMEDIACODEC_INFO_TRY_AGAIN_LATER) return 0;
+            if (inIdx < 0) { log_error_once("dequeueInputBuffer EOS", (int)inIdx); return -1; }
+            media_status_t st = AMediaCodec_queueInputBuffer(d->codec, (size_t)inIdx, 0, 0,
+                                                             (uint64_t)d->nextTimeUs,
+                                                             AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM);
+            if (st != AMEDIA_OK) { log_error_once("queueInputBuffer EOS", (int)st); return -1; }
+            d->drained = 1;
+            return 0;
         } else {
-            return 0;                       /* Out of compressed data: wait for more feed */
+            return 0;
         }
     }
     return 0;
+}
+
+/* One call per movie frame. Hardware decoders (Qualcomm c2.qti.*) are asynchronous: polling the
+ * output with no wait missed ~9% of frames, and every miss shifted the picture one frame later
+ * for good (the movie ended ~3 s behind its audio). Now we wait a little for the picture, and
+ * when a miss happened anyway, later calls drop queued pictures to catch up with the audio. */
+int sr_h264_frame(int id, int eos, uint8_t *dst, int frameWidth, int pixelMode) {
+    if (id < 0 || id >= MAX_DEC || !s_dec[id].used) return -1;
+    Dec *d = &s_dec[id];
+    if (d->failed || !d->codec) return 0;
+
+    int got = 0;
+    for (int tries = 0; tries < 8 && !got; tries++) {
+        if (feed_all(d, eos) < 0) { d->failed = 1; return 0; }
+        /* wait up to ~24 ms in total once frames flow (a 480x272 picture takes ~2 ms); before
+         * the first picture the decoder may still need more input, so only poll briefly */
+        int r = pump_out(d, dst, frameWidth, pixelMode, d->started ? 3000 : 1000);
+        if (r < 0) { d->failed = 1; return 0; }
+        if (r > 0) got = 1;
+        else if (!d->started && d->esCur >= d->esLen) break;   /* needs more feed first */
+    }
+    if (!got) {
+        if (d->started) d->behind++;
+        if (mflog()) fprintf(stderr, "h264: no picture this frame (behind %d)\n", d->behind);
+        return 0;
+    }
+    d->started = 1;
+    /* Catch up: for every frame we missed, drop one picture that is already waiting. */
+    while (d->behind > 0) {
+        feed_all(d, eos);
+        int r = pump_out(d, dst, frameWidth, pixelMode, 0);
+        if (r <= 0) break;
+        d->behind--;
+        if (mflog()) fprintf(stderr, "h264: caught up one frame (behind %d)\n", d->behind);
+    }
+    return 1;
 }

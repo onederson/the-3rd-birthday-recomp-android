@@ -127,7 +127,16 @@ if ($Publish) {
     New-Item -ItemType Directory -Force "$st\kit\game" | Out-Null
     foreach ($f in 'hooks.txt', 'game_addrs.h', 'mods_gen.c', 'mods_hooks.h') { Copy-Item "$out\$f" "$st\kit\game\" }
     Compress-Archive -Path "$st\kit\rt", "$st\kit\game" -DestinationPath "$aa\compile_kit.zip" -Force
-    $id = 'publish-' + (Get-FileHash "$aa\compile_kit.zip" -Algorithm SHA256).Hash.Substring(0, 12) + '-' + (Get-Content (Join-Path $root 'VERSION') -Raw).Trim()
+    # Kit id from the kit's CONTENTS (path + hash of each file), not the zip: Compress-Archive stores
+    # timestamps, so hashing the zip changed the id on every build and made every app update rebuild
+    # the game on the phone (~10 min) even when nothing the game code uses had changed.
+    $kitRoot = "$st\kit"
+    $manifest = (Get-ChildItem $kitRoot -Recurse -File | Sort-Object FullName | ForEach-Object {
+        $_.FullName.Substring($kitRoot.Length + 1).Replace('\', '/') + ' ' + (Get-FileHash $_.FullName -Algorithm SHA256).Hash
+    }) -join "`n"
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $kitHash = -join ($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($manifest)) | ForEach-Object { $_.ToString('X2') })
+    $id = 'publish-' + $kitHash.Substring(0, 12) + '-' + (Get-Content (Join-Path $root 'VERSION') -Raw).Trim()
     Set-Content "$aa\kit_version.txt" $id -Encoding ascii -NoNewline
     $files = Get-ChildItem $aa -Recurse -File | Where-Object { $_.Extension -ne '.zip' -and $_.Name -ne 't3b_assets.txt' -and $_.Name -ne 'kit_version.txt' } |
              ForEach-Object { $_.FullName.Substring($aa.Length + 1).Replace('\', '/') }
