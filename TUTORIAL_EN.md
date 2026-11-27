@@ -44,7 +44,7 @@ Check it's the right version: the code **ULUS10567** is on the game case.
 ## 3. Download and install the app
 
 1. On the phone, open: **https://github.com/onederson/the-3rd-birthday-recomp-android/releases/latest**
-2. Under **Assets**, tap **`the-3rd-birthday-android-v1.0.apk`** to download it.
+2. Under **Assets**, tap **`the-3rd-birthday-android-v1.1.apk`** to download it.
 3. Tap the downloaded file (in the download notification or in the **Download** folder).
 4. Android will warn that the app comes from an unknown source: tap **Settings**, turn on **Allow from this source** and go back.
 5. Tap **Install**.
