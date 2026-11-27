@@ -104,6 +104,9 @@ if ($Publish) {
     New-Item -ItemType Directory -Force "$aa\assets\vfpu", "$aa\font" | Out-Null
     Copy-Item (Join-Path $root 'runtime\assets\vfpu\*.dat') "$aa\assets\vfpu\"
     Copy-Item (Join-Path $root 'runtime\font\*.pgf') "$aa\font\"
+    # zig is MIT licensed: its license text ships with the binary
+    New-Item -ItemType Directory -Force "$aa\licenses" | Out-Null
+    Copy-Item "$zdir\LICENSE" "$aa\licenses\zig-LICENSE.txt"
     $st = Join-Path $out 'publish_stage'
     if (Test-Path $st) { Remove-Item $st -Recurse -Force }
     # zig_lib.zip -> lib/{include, libc/include/{aarch64-linux-musl,generic-musl,any-linux-any}}
