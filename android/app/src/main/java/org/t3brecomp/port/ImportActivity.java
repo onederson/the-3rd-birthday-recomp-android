@@ -413,6 +413,25 @@ public class ImportActivity extends Activity implements ImportService.Listener {
             mPrimaryBtn.setVisibility(View.VISIBLE);
             mPrimaryBtn.setText(GameInstall.L("Continuar", "Resume"));
             mPrimaryBtn.setOnClickListener(v -> ImportService.startResume(this));
+        } else if (info.hasIso) {
+            // the disc was imported before but the built game is from an older app version:
+            // rebuild from the copy the app kept, no need to pick the file again
+            mStepView.setVisibility(View.VISIBLE);
+            mStepView.setText(GameInstall.L(
+                    "O app foi atualizado e o jogo precisa ser montado de novo (usa a ISO que voce ja importou).",
+                    "The app was updated and the game needs to be built again (uses the ISO you already imported)."));
+            mProgress.setVisibility(View.GONE);
+            mPctView.setVisibility(View.GONE);
+
+            mSecondaryBtn.setVisibility(View.VISIBLE);
+            mSecondaryBtn.setBackground(roundedBox(C_CTRL, 0, 8));
+            mSecondaryBtn.setTextColor(C_TEXT);
+            mSecondaryBtn.setText(GameInstall.L("Escolher outra ISO", "Choose another ISO"));
+            mSecondaryBtn.setOnClickListener(v -> pickIso());
+
+            mPrimaryBtn.setVisibility(View.VISIBLE);
+            mPrimaryBtn.setText(GameInstall.L("Atualizar o jogo", "Update the game"));
+            mPrimaryBtn.setOnClickListener(v -> ImportService.startResume(this));
         } else {
             mStepView.setVisibility(View.GONE);
             mProgress.setVisibility(View.GONE);

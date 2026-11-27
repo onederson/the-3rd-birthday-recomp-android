@@ -253,8 +253,14 @@ public final class GameInstall {
         }
     }
 
+    /** Bump when the compile flags change (they are not part of the kit) to force one rebuild. */
+    private static final String COMPILE_REV = "c1";
+
+    /** What ok.txt must hold for the built game to be reused. Only the compile kit (runtime
+     *  headers, hooks; its id changes when they do) and the compile flags matter: an app update
+     *  that changes neither keeps the game and opens it directly, without a new 10 min build. */
     public static String expectedOkMarker(Context ctx) {
-        return getAppVersionCode(ctx) + ":" + readKitVersion(ctx);
+        return COMPILE_REV + ":" + readKitVersion(ctx);
     }
 
     public static boolean isGameInstalled(Context ctx) {

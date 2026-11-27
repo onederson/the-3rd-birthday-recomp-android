@@ -19,8 +19,8 @@ android {
         applicationId = 'org.t3brecomp.port'
         minSdk = 29
         targetSdk = 36
-        versionCode = 1
-        versionName = file("${t3bRoot}/VERSION").text.trim() + '-android'
+        versionCode = 10   // 1.0
+        versionName = file("${t3bRoot}/android/VERSION").text.trim()
         ndk { abiFilters 'arm64-v8a' }
         manifestPlaceholders = [extractNative: t3bPublish ? 'true' : 'false']
         externalNativeBuild {

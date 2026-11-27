@@ -15,7 +15,7 @@ set(RT   "${T3B_ROOT}/runtime/src/rt")
 set(TP   "${T3B_ROOT}/runtime/third_party")
 set(OUT  "${T3B_ROOT}/build/${T3B_GAME}")
 set(DEPS "${T3B_ROOT}/android/deps")
-file(READ "${T3B_ROOT}/VERSION" T3B_VERSION)
+file(READ "${T3B_ROOT}/android/VERSION" T3B_VERSION)   # the Android port has its own version (android/VERSION)
 string(STRIP "${T3B_VERSION}" T3B_VERSION)
 
 # ---- SDL3 (shared, as SDLActivity expects libSDL3.so) ----
