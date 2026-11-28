@@ -218,12 +218,20 @@ static void trim(char *t) {
     size_t n = strlen(t);
     while (n && (t[n - 1] == ' ' || t[n - 1] == '\t' || t[n - 1] == '\r' || t[n - 1] == '\n')) t[--n] = 0;
 }
+/* Open a settings file for writing. A file put there by `adb push` belongs to the shell user and
+ * is read-only for the app (settings then never stick, A71): the folder is the app's, so remove
+ * it and create it again. */
+static FILE *cfg_fopen_w(const char *path) {
+    FILE *f = fopen(path, "w");
+    if (!f) { remove(path); f = fopen(path, "w"); }
+    return f;
+}
 static const char *ctl_path(void) {   /* SR_CONTROLS_CFG: test runs keep the player's file */
     const char *e = getenv("SR_CONTROLS_CFG");
     return e && *e ? e : "controls.cfg";
 }
 static void bind_save(void) {
-    FILE *f = fopen(ctl_path(), "w");
+    FILE *f = cfg_fopen_w(ctl_path());
     if (!f) return;
     fprintf(f, "# action = key, key | gamepad button   (keys may be Mouse Left / Middle / Right / 4 / 5;\n"
                "# the Esc menu's Controls page and the launcher edit this file)\nbinds_version = 2\n");
@@ -1353,7 +1361,7 @@ void sdl3vk_cfg_set(const char *key, int v) {
     for (i = 0; i < n; i++) if (!strcmp(keys[i], key)) break;
     if (i == n) { if (n == GCFG_MAX) return; SDL_strlcpy(keys[n++], key, 40); }
     vals[i] = v;
-    FILE *f = fopen("graphics.cfg", "w");
+    FILE *f = cfg_fopen_w("graphics.cfg");
     if (!f) return;
     for (int k = 0; k < n; k++) fprintf(f, "%s=%d\n", keys[k], vals[k]);
     fclose(f);
@@ -1433,7 +1441,7 @@ int sdl3vk_render_scale(void) {
             char line[128];
             while (fgets(line, sizeof(line), f)) { int v; if (sscanf(line, "render_scale=%d", &v) == 1) want = v; }
             fclose(f);
-        } else if ((f = fopen("graphics.cfg", "w")) != NULL) {
+        } else if ((f = cfg_fopen_w("graphics.cfg")) != NULL) {
             fprintf(f, "render_scale=0\n");
             fclose(f);
         }

@@ -47,6 +47,7 @@ static void load(void) {
 }
 static void save(void) {
     FILE *f = fopen(cfg_path(), "w");
+    if (!f) { remove(cfg_path()); f = fopen(cfg_path(), "w"); }   /* adb-pushed file: read-only for the app */
     if (!f) return;
     fprintf(f, "# cheats (Esc menu > Cheats): 1 = on\n");
     for (int i = 0; i < NCHEAT; i++) fprintf(f, "%s = %d\n", k_cheat[i].id, s_on[i]);

@@ -146,6 +146,7 @@ static struct { uint32_t base; float eye[3]; } s_last[MAX_CAMS];
 
 static void cfg_save(void) {
     FILE *f = fopen(CFG_FILE, "w");
+    if (!f) { remove(CFG_FILE); f = fopen(CFG_FILE, "w"); }   /* adb-pushed file: read-only for the app */
     if (!f) return;
     fprintf(f, "sensitivity=%.2f\ninvert_x=%d\ninvert_y=%d\nrecenter=%d\nrecenter_delay=%.2f\nrecenter_delay_still=%.2f\nstyle=%d\nfree_aim=%d\nanalog_move=%d\n",
             s_speed, s_inv_x, s_inv_y, s_recenter, s_recenter_delay, s_recenter_delay_still, s_style, s_free_aim, s_analog_move);
