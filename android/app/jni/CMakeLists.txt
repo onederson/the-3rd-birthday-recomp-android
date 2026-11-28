@@ -61,10 +61,13 @@ add_library(main SHARED ${RT_SRCS} ${AT3_SRCS} "${RT}/at3_bridge.cpp"
 target_include_directories(main PRIVATE "${RT}" "${RT}/platform" "${OUT}" "${DEPS}"
                            "${TP}/at3_standalone" "${TP}/at3_shim" "${ED_DIR}")
 target_compile_definitions(main PRIVATE SR_SDL3VK _GNU_SOURCE SR_VERSION="${T3B_VERSION}")
-target_compile_options(main PRIVATE -O2 -fno-math-errno -w
+# The runtime (GE, T&L, ATRAC3+, xBRZ) is a large share of the frame: -O3, tuned for the big
+# cores of current phones (-mtune only schedules; the code still runs on any ARMv8-A).
+set(T3B_RT_OPT -O3 -fno-math-errno -mtune=cortex-x1 -fomit-frame-pointer -ffp-contract=fast)
+target_compile_options(main PRIVATE ${T3B_RT_OPT} -w
                        $<$<COMPILE_LANGUAGE:C>:-std=gnu11>
                        $<$<COMPILE_LANGUAGE:CXX>:-std=c++17>)
-target_link_libraries(main PRIVATE SDL3::SDL3-shared vulkan android log mediandk m dl)
+target_link_libraries(main PRIVATE SDL3::SDL3-shared vulkan android log mediandk aaudio m dl)
 # 16 KB page devices (Android 15+): keep segments aligned
 target_link_options(main PRIVATE "-Wl,-z,max-page-size=16384")
 
