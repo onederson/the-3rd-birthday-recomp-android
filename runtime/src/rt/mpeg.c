@@ -87,6 +87,8 @@ typedef struct {
     int h264Init, h264Frames;
     int defaultFrameWidth, pixelMode;
     int esBuffers[2];           /* MPEG_DATA_ES_BUFFERS: allocated-flag per ES buffer */
+    uint32_t lastBuf[2], lastBufBytes[2];
+    int lastBufIdx;
     unsigned long long startMs; /* wall clock at sceMpegCreate (session length log) */
     struct AudioDemux *audio;   /* ATRAC3+ track demuxed from the ring data (NULL until fed) */
     /* stream map: small fixed table sid -> (type,num,needsReset) */
@@ -649,6 +651,21 @@ uint32_t mpeg_avc_decode(uint32_t mpegAddr, uint32_t auAddr, uint32_t frameWidth
     if (frameWidth == 0 || frameWidth > 2048)
         frameWidth = ctx->defaultFrameWidth ? (uint32_t)ctx->defaultFrameWidth : 512u;
     uint32_t buffer = bufferAddr ? MEM_R32(bufferAddr) : 0;
+    uint32_t vbytes = 0;
+    if (buffer) {
+        vbytes = video_buffer_bytes(frameWidth, ctx->pixelMode);
+        uint32_t bphys = buffer & 0x0FFFFFFFu;
+        if (ctx->lastBuf[0] == bphys) {
+            ctx->lastBufBytes[0] = vbytes;
+        } else if (ctx->lastBuf[1] == bphys) {
+            ctx->lastBufBytes[1] = vbytes;
+        } else {
+            int slot = ctx->lastBufIdx & 1;
+            ctx->lastBuf[slot] = bphys;
+            ctx->lastBufBytes[slot] = vbytes;
+            ctx->lastBufIdx++;
+        }
+    }
 
     ctx->videoPts += videoTimestampStep;
     /* Report "a frame was produced" (1) every decode; the game keeps feeding/decoding until it has
@@ -669,7 +686,7 @@ uint32_t mpeg_avc_decode(uint32_t mpegAddr, uint32_t auAddr, uint32_t frameWidth
         clear_video_buffer(buffer, frameWidth, ctx->pixelMode);
     {
         extern void sr_gpu_vram_dirty(uint32_t addr, uint32_t bytes);
-        if (buffer) sr_gpu_vram_dirty(buffer, video_buffer_bytes(frameWidth, ctx->pixelMode));
+        if (buffer) sr_gpu_vram_dirty(buffer, vbytes);
     }
     if (initAddr) MEM_W32(initAddr, 1);
     if (getenv("SR_MPEGLOG")) {
@@ -677,6 +694,20 @@ uint32_t mpeg_avc_decode(uint32_t mpegAddr, uint32_t auAddr, uint32_t frameWidth
         if (n++ < 32 || (n & 0xFF) == 0)
             fprintf(stderr, "MpegAvcDecode #%d buf=0x%x fw=%u pts=%lld dec=%d frames=%d\n",
                     n, buffer, frameWidth, (long long)ctx->videoPts, gotFrame, ctx->h264Frames);
+    }
+    return 0;
+}
+
+int sr_mpeg_is_video_buf(uint32_t addr) {
+    extern int g_mpeg_live;
+    if (g_mpeg_live <= 0) return 0;
+    uint32_t a = addr & 0x0FFFFFFFu;
+    for (int i = 0; i < 8; i++) {
+        if (!s_mpeg[i].used) continue;
+        for (int j = 0; j < 2; j++) {
+            uint32_t b = s_mpeg[i].lastBuf[j], len = s_mpeg[i].lastBufBytes[j];
+            if (len && a >= b && a < b + len) return 1;
+        }
     }
     return 0;
 }

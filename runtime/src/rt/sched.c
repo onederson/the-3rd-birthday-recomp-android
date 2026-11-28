@@ -164,6 +164,8 @@ int sched_vbl_paced(void) { pace_setup(); return s_pace_on > 0; }
 /* Fast-forward at runtime (skipping the boot logos): vblanks stop waiting for real time. When it
  * ends, the real-time clock is rebased onto the virtual one so time simply continues (otherwise
  * every timed wait would stall until real time caught up with the fast-forwarded clock). */
+static float s_late_avg;
+static int s_prev_late;
 static int s_ff = 0;
 void sched_set_fast_forward(int on) {
     pace_setup();
@@ -174,6 +176,7 @@ void sched_set_fast_forward(int on) {
         s_vbl_next = (double)c.QuadPart;
         vbl_next_us_sync();
         s_pace_on = 1; s_ff = 0;
+        s_late_avg = 0.0f; s_prev_late = 0;
     }
 }
 int sched_fast_forward(void) { return s_ff; }
@@ -247,6 +250,7 @@ static void sleep_until_us(uint64_t target_us) {
  * 60 fps on a GPU that can't): a moving average of "more than 4 ms late", ~1 s memory. The
  * frame interpolation drops its in-between frames while this is high (gui.c). */
 static float s_late_avg = 0.0f;
+static int s_prev_late = 0;
 float sched_late_fraction(void) { return s_late_avg; }
 
 static void vblank_pace(void) {
@@ -255,8 +259,16 @@ static void vblank_pace(void) {
     double period = (double)s_qfreq.QuadPart / 59.94;
     LARGE_INTEGER now; QueryPerformanceCounter(&now);
     {
+        /* A 30 fps game frame spans 2 vblanks (~33.37 ms) on one cooperative fiber thread: a
+         * 17..32 ms frame delays the middle vblank past +4 ms while the second vblank still
+         * finishes on time with zero real-time slip. Count a vblank as late only when it slips
+         * past a whole vblank period (causing resync) or two vblanks in a row are >4 ms late. */
         const double late_ms = ((double)now.QuadPart - s_vbl_next) * 1000.0 / (double)s_qfreq.QuadPart;
-        s_late_avg += ((late_ms > 4.0 ? 1.0f : 0.0f) - s_late_avg) * (1.0f / 60.0f);
+        const int over4 = late_ms > 4.0;
+        const int resync = (double)now.QuadPart > s_vbl_next + period;
+        const int real_late = resync || (s_prev_late && over4);
+        s_prev_late = over4;
+        s_late_avg += ((real_late ? 1.0f : 0.0f) - s_late_avg) * (1.0f / 60.0f);
     }
     if (s_vbl_next > (double)now.QuadPart) {
         const uint64_t t0 = qpc_us();

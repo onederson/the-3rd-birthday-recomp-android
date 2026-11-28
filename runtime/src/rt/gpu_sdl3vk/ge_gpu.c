@@ -139,6 +139,7 @@ typedef struct {
     VkDescriptorSet set;
     int w, h;
     int pending;                           /* referenced by not-yet-submitted batches */
+    int updates;
     uint64_t lru;
 } TexEnt;
 
@@ -1520,9 +1521,10 @@ static int s_upscale = -1;
 void gegpu_set_upscale(int f) { s_upscale = f; }
 extern void xbrz_scale_rgba(int factor, const uint32_t *src, uint32_t *dst, int w, int h);
 static uint32_t *tex_upscale(const uint32_t *px, int w, int h, int *rw, int *rh) {
+    extern int sr_mpeg_is_video_buf(uint32_t addr);
     if (s_upscale < 0) s_upscale = sdl3vk_cfg_get("tex_upscale", 1);
     const int f = s_upscale;
-    if (f < 2 || f > 4 || (s_ge->tex_addr & 0x0F000000u) == 0x04000000u) return NULL;
+    if (f < 2 || f > 4 || (s_ge->tex_addr & 0x0F000000u) == 0x04000000u || sr_mpeg_is_video_buf(s_ge->tex_addr)) return NULL;
     uint32_t *out = (uint32_t *)malloc((size_t)w * h * f * f * 4);
     if (!out) return NULL;
     const uint64_t t0 = now_us();
@@ -1577,10 +1579,11 @@ static VkDescriptorSet tex_get(void) {
         if (e->hash == hash) { e->pending = 1; return e->set; }
         /* same texture state, new contents: update in place (cache stays bounded) */
         if (e->pending) submit_pending();
+        if (e->updates < 1000) e->updates++;
         { const uint64_t t0 = now_us(); ge_decode_tex_rgba(s_texscratch); s_t_texdec += now_us() - t0; }
         int rw = w, rh = h;
         uint32_t *rep = tp_replace(s_texscratch, w, h, &rw, &rh);
-        if (!rep) { prompts_patch(s_texscratch, w, h); rep = tex_upscale(s_texscratch, w, h, &rw, &rh); }
+        if (!rep) { prompts_patch(s_texscratch, w, h); if (e->updates < 2) rep = tex_upscale(s_texscratch, w, h, &rw, &rh); }
         if (rep && rw == e->w && rh == e->h) {  /* same size as before: just new pixels */
             const int ok = tex_upload(e->img, rep, rw, rh);
             free(rep);
@@ -2491,7 +2494,7 @@ static uint32_t fi_hash(const uint32_t *k, int n) {
 /* GE primitive start: register the draw in the frame table (3D only) and make it current. */
 static void hook_draw_begin(const GeDrawInfo *d) {
     s_draw_has_prev = !d->through && d->has_prev;
-    if (!s_fi_on) { s_fi_draw = -1; return; }
+    if (!s_fi_on || !s_fi_ok) { s_fi_draw = -1; return; }
     FiFrame *f = s_fi[s_fi_cur];
     if (d->through || f->nd >= FI_MAX_DRAWS) { s_fi_draw = -1; if (!d->through) fi_invalidate(); return; }
     /* occurrence of this key so far in the frame */
@@ -2546,8 +2549,9 @@ static uint8_t s_fi_used[FI_MAX_DRAWS];
 /* When the two frames have a different number of draws with this key (a letter of the Game
  * Over title blinking, issue #11), some draw has no true partner, and the nearest free one can
  * be the next letter over: then only a partner in practically the same place counts (the draw
- * is otherwise not moved). FI_SAME_POS is in NDC (2 = screen height): about 3 pixels at 1x. */
-#define FI_SAME_POS 0.02f
+ * is otherwise not moved). FI_SAME_POS is in NDC (2 = screen height): under a pixel at 1x; 0.02
+ * still let the Game Over letters' little corner marks swap places. */
+#define FI_SAME_POS 0.005f
 static int fi_match(const FiFrame *f, const FiFrame *cur, const FiDraw *x) {
     const uint32_t n = fi_count(f, x->key);
     const int strict = n != fi_count(cur, x->key);
@@ -2891,7 +2895,7 @@ void *gegpu_interp_frame(uint32_t fbaddr, int fmt, float t) {
         gpu_idle();
         s_nverts = 0;
     }
-    s_fi_ok = 1;
+    { extern int g_mpeg_live; s_fi_ok = (g_mpeg_live <= 0); }
     if (slot < 0) return NULL;
     Shadow *sh = &s_shadow[slot];
     if (!cmd_begin()) return NULL;
@@ -3034,7 +3038,7 @@ int gegpu_interp_frames(uint32_t fbaddr, int fmt, int k, int set, void **out) {
         s_fi_nops = 0; s_fi_nb = 0;
         memset(s_fi_seeded, 0, sizeof(s_fi_seeded));
         s_fi_draw = -1;
-        s_fi_ok = 1;
+        { extern int g_mpeg_live; s_fi_ok = (g_mpeg_live <= 0); }
     }
     if (s_nverts > MAX_VERTS / 2) { gpu_idle(); s_nverts = 0; }
     if (!ok) { s_cnt_present_cpu++; return 0; }

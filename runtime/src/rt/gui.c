@@ -889,6 +889,17 @@ static void maybe_open_menu(uint32_t fbaddr, int fmt, uint32_t stride) {
     adapt_hold(3.0);                            /* the menu's pause made vblanks late */
 }
 
+static void maybe_encrypted_notice(void) {
+    /* an encrypted save was met (savedata.c): explain once there is a frame to draw on */
+    extern int g_sd_encrypted_notice; extern void sr_savedata_encrypted_notice(void);
+    if (g_sd_encrypted_notice == 1 && s_last_ok) {
+        g_sd_encrypted_notice = 2;
+        s_fi_phase = 0;
+        sdl3vk_pq_wait(-1);
+        sr_savedata_encrypted_notice();
+    }
+}
+
 /* A PC that can't keep up with 60 fps here (vblanks keep arriving late) would slow the whole
  * game down, sound included: show the game's own 30 fps for a while, then try again (waiting
  * longer each time it fails, up to a minute). Returns 1 while in-between frames are dropped. */
@@ -998,7 +1009,9 @@ void gui_present(uint32_t fbaddr, int fmt, uint32_t stride) {
             }
         }
 #endif
-        { extern int g_ge_interp_on; g_ge_interp_on = gegpu_interp_enabled(); }
+        extern int g_mpeg_live;
+        const int mpeg_live = g_mpeg_live > 0;
+        { extern int g_ge_interp_on; g_ge_interp_on = gegpu_interp_enabled() && !mpeg_live; }
         s_hfr = gegpu_interp_enabled() && sdl3vk_target_hz() > 65.0f;
         if (s_hfr) {
             /* High refresh rate: this game frame's in-between frames and the frame itself are
@@ -1014,8 +1027,7 @@ void gui_present(uint32_t fbaddr, int fmt, uint32_t stride) {
             last_flip = vb;
             s_fi_phase = 0;
             const double period_s = (double)nvb / 59.94;
-            int k = (int)(period_s * sdl3vk_target_hz() + 0.5);
-            k = hfr_adapt(k, nvb);
+            int k = mpeg_live ? 1 : hfr_adapt((int)(period_s * sdl3vk_target_hz() + 0.5), nvb);
             if (k < 1) k = 1;
             if (k > GEGPU_HFR_MAX) k = GEGPU_HFR_MAX;
             set ^= 1;
@@ -1051,7 +1063,7 @@ void gui_present(uint32_t fbaddr, int fmt, uint32_t stride) {
             static uint64_t last_flip = 0;
             const uint64_t vb = sched_vblank_count();
             if (s_fi_phase) fi_show_held();              /* still holding the previous frame */
-            const int drop = fi_adapt_drop();
+            const int drop = mpeg_live ? 1 : fi_adapt_drop();
             mid = gegpu_interp_frame(fbaddr, fmt, !drop && vb - last_flip == 2 ? 0.5f : -1.0f);
             { extern void ge_interp_frame(void); ge_interp_frame(); }   /* skinned-draw tables */
             last_flip = vb;
@@ -1089,6 +1101,7 @@ void gui_present(uint32_t fbaddr, int fmt, uint32_t stride) {
                 }
             }
         }
+        maybe_encrypted_notice();
         maybe_open_menu(fbaddr, fmt, stride);
         latch_input();
         goto pace;
